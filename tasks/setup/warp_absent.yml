@@ -18,8 +18,29 @@
   failed_when: false
   become: "{{ _fcp_become | default(true) }}"
 
+# Only a WARP client the role set up (its unit drop-in is there, and stays
+# after a take-down): one installed on the machine for anything else is left
+# alone.
+- name: Look for the role's warp-svc drop-in
+  stat:
+    path: "{{ _warp_dropin_path | default('/etc/systemd/system/warp-svc.service.d/freesocks.conf') }}"
+  register: _warp_ours
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Note a WARP client the role did not set up
+  debug:
+    msg: >-
+      warp-svc is installed but was not set up by this role (no
+      {{ _warp_dropin_path | default('/etc/systemd/system/warp-svc.service.d/freesocks.conf') }}):
+      left as it is.
+  when:
+    - "'warp-svc.service' in (_warp_unit.stdout | default(''))"
+    - not _warp_ours.stat.exists
+
 - name: Take the WARP proxy out of the way
-  when: "'warp-svc.service' in (_warp_unit.stdout | default(''))"
+  when:
+    - "'warp-svc.service' in (_warp_unit.stdout | default(''))"
+    - _warp_ours.stat.exists
   block:
     - name: Look at warp-svc
       command: systemctl is-enabled warp-svc

@@ -23,6 +23,8 @@
 #       stops the run, and so does (k) a warp-svc that never answers;
 #   (l) taken down: disconnected, stopped, disabled, masked, no listener;
 #       (l2) again: nothing changes; (l3) no unit: nothing at all;
+#       (l4) a WARP client without the role's drop-in is not the role's:
+#       left running, untouched;
 #   (s) the structure: defaults, the drop-in, main.yml's gate, the wipe.
 #
 # Run: ansible-playbook tests/test_warp_egress.yml
@@ -35,6 +37,8 @@
     _fcp_become: false
     node_name: "quiet-falcon-nest"
     _warp_port: 40000
+    # The role's unit drop-in: what marks a WARP client as the role's own.
+    _warp_dropin_path: "{{ playbook_dir }}/.warp/freesocks.conf"
     freesocks_warp_check_tries: 2
     freesocks_warp_check_delay: 0
     # A fresh install: the package's unit, nothing configured.
@@ -251,6 +255,27 @@
             label: "{{ _case.label }}"
 
         # (l)
+        - name: (l4) a WARP client the role did not set up (no drop-in of its own)
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _ready | to_nice_json }}"
+        - name: (l4) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_absent.yml
+        - name: (l4) left exactly as it was
+          vars:
+            _h: "{{ lookup('file', _state_file) | from_json }}"
+          assert:
+            that:
+              - _h.calls == [['systemctl', 'list-unit-files', 'warp-svc.service', '--no-legend']]
+              - _h.active and _h.connected and _h.enabled == 'enabled'
+            success_msg: "someone else's WARP client is not touched."
+
+        - name: (l) the role's drop-in
+          copy:
+            dest: "{{ _warp_dropin_path }}"
+            content: "# role drop-in\n"
         - name: (l) a running proxy FCP no longer asks for
           copy:
             dest: "{{ _state_file }}"
@@ -327,6 +352,7 @@
               - "_main.index('include_tasks: setup/remnawave.yml') < _main.index('include_tasks: setup/warp.yml')"
               - "_main.index('include_tasks: setup/warp.yml') < _main.index('include_tasks: providers/fcp/applied.yml')"
               - "'registration delete' in _wipe"
+              - "'path: /etc/systemd/system/warp-svc.service.d/freesocks.conf' in _wipe"
               - "_wipe.index('registration delete') < _wipe.index('name: Remove the WARP client')"
               - "_wipe.index('name: Remove the WARP client') < _wipe.index('name: Tell FCP the machine is wiped')"
             success_msg: "defaults, drop-in, gate and wipe order in place."

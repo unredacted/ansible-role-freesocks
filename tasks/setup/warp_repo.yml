@@ -11,12 +11,16 @@
     mode: '0755'
   become: yes
 
+# Fetched again every run (changed only when the file differs): Cloudflare
+# extends the key's expiry by re-publishing it under the same fingerprint, and
+# a copy from before that stops verifying the repository once its old expiry
+# passes, though its fingerprint still matches.
 - name: Download Cloudflare's package signing key
   get_url:
     url: "{{ freesocks_warp_signing_key_url }}"
     dest: /etc/apt/keyrings/cloudflare-warp-archive-keyring.asc
     mode: '0644'
-    force: no
+    force: yes
   become: yes
 
 # Only the fingerprint records of the PRIMARY keys (the `fpr` line right after

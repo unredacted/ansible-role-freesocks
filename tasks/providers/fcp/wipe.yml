@@ -127,15 +127,16 @@
 # for it), then the package, its repository and its state. A registration
 # that cannot be deleted is a free one nobody uses any more: noted, and the
 # wipe goes on.
-- name: Look for the warp-svc unit
-  command: systemctl list-unit-files warp-svc.service --no-legend
-  register: _warp_unit
-  changed_when: false
-  failed_when: false
+# Only a WARP client the role set up (its unit drop-in is there): one
+# installed on the machine for anything else is left alone.
+- name: Look for the role's warp-svc drop-in
+  stat:
+    path: /etc/systemd/system/warp-svc.service.d/freesocks.conf
+  register: _warp_ours
   become: yes
 
 - name: Remove the WARP egress proxy
-  when: "'warp-svc.service' in (_warp_unit.stdout | default(''))"
+  when: _warp_ours.stat.exists
   become: yes
   block:
     - name: Start warp-svc to delete its registration
@@ -165,6 +166,7 @@
         purge: yes
 
 - name: Remove the WARP client's repository and state
+  when: _warp_ours.stat.exists
   file:
     path: "{{ item }}"
     state: absent

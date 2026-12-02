@@ -17,5 +17,6 @@ tests/.pull/
 tests/.sysctl/
 tests/.caddyfile.rendered
 tests/.compose.rendered
-tests/.node_secret/tests/.warp/
+tests/.node_secret/
+tests/.warp/
 tests/.warp-report/
