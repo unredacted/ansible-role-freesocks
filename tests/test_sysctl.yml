@@ -16,7 +16,10 @@
 #   (j) a machine an earlier release gave BBR has no earlier values: none
 #       are invented, and off leaves the kernel to its next boot;
 #   (h) a kernel without BBR stops the run and leaves no boot file asking for
-#       it; (i) with both off the drop-in is removed.
+#       it; (k) TIME_WAIT reuse (on by default) is in the drop-in and the
+#       kernel, applied again when the kernel lost it, and off leaves the
+#       drop-in while the kernel keeps it until the next boot; (i) with all
+#       three off the drop-in is removed.
 # (a)-(d) run with BBR off, to look at the buffers alone.
 #
 # Run: ansible-playbook tests/test_sysctl.yml
@@ -39,6 +42,7 @@
         net.core.default_qdisc: pfifo_fast
         net.ipv4.tcp_congestion_control: cubic
         net.ipv4.tcp_available_congestion_control: "reno cubic"
+        net.ipv4.tcp_tw_reuse: "2"
       calls: []
     # eth0: multiqueue, the IPv4 default route. eth1: one queue, the IPv6
     # default route. tun0: a second IPv4 default route with shaping on it.
@@ -146,10 +150,11 @@
       loop: [sysctl, modprobe, ip, tc]
 
     - block:
-        - name: BBR is on unless turned off
+        - name: BBR and TIME_WAIT reuse are on unless turned off
           assert:
             that:
               - (lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml).node_tcp_bbr == true
+              - (lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml).node_tcp_tw_reuse == true
             quiet: true
 
         - name: (a) the default, on a kernel with its usual limits
@@ -172,6 +177,8 @@
               - _k['values']['net.core.rmem_max'] == '16777216'
               - _k['values']['net.core.wmem_max'] == '16777216'
               - _k['values']['net.ipv4.tcp_congestion_control'] == 'cubic'
+              - "'net.ipv4.tcp_tw_reuse = 1' in lookup('file', node_sysctl_file)"
+              - _k['values']['net.ipv4.tcp_tw_reuse'] == '1'
               - _sysctl_applied is changed
               - not (node_sysctl_modules_file is exists)
             success_msg: "QUIC buffers raised, at once and at boot."
@@ -387,13 +394,63 @@
                   - (lookup('file', _state_file) | from_json)['qdiscs']['eth1'][0]['kind'] == 'fq_codel'
                 success_msg: "no BBR: the run stops, no boot file, no record, no qdisc changed."
 
-        - name: (i) both off
+        - name: (k) a kernel with its usual settings
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _kernel_default | to_nice_json }}"
+        - name: (k) TIME_WAIT reuse alone
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/sysctl.yml
+          vars:
+            node_quic_buffers: false
+        - name: (k) in the drop-in and the kernel
+          assert:
+            that:
+              - "'net.ipv4.tcp_tw_reuse = 1' in lookup('file', node_sysctl_file)"
+              - "'rmem_max' not in lookup('file', node_sysctl_file)"
+              - (lookup('file', _state_file) | from_json)['values']['net.ipv4.tcp_tw_reuse'] == '1'
+              - _sysctl_applied is changed
+            success_msg: "TIME_WAIT reuse on, at once and at boot."
+        - name: (k2) the kernel lost it (a reboot before the drop-in existed, say)
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ (lookup('file', _state_file) | from_json) | combine({'values': {'net.ipv4.tcp_tw_reuse': '2'}}, recursive=true) | to_nice_json }}"
+        - name: (k2) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/sysctl.yml
+          vars:
+            node_quic_buffers: false
+        - name: (k2) applied again though the file did not change
+          assert:
+            that:
+              - _sysctl_written is not changed
+              - _sysctl_applied is changed
+              - (lookup('file', _state_file) | from_json)['values']['net.ipv4.tcp_tw_reuse'] == '1'
+            success_msg: "a lost value comes back."
+        - name: (k3) off, with the buffers on
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/sysctl.yml
+          vars:
+            node_tcp_tw_reuse: false
+        - name: (k3) gone from the drop-in, the kernel keeps it until the next boot
+          assert:
+            that:
+              - "'net.ipv4.tcp_tw_reuse' not in lookup('file', node_sysctl_file)"
+              - "'net.core.rmem_max = 16777216' in lookup('file', node_sysctl_file)"
+              - (lookup('file', _state_file) | from_json)['values']['net.ipv4.tcp_tw_reuse'] == '1'
+            success_msg: "off: the line leaves the drop-in."
+
+        - name: (i) all three off
           include_role:
             name: ansible-role-freesocks
             tasks_from: setup/sysctl.yml
           vars:
             node_quic_buffers: false
             node_tcp_bbr: false
+            node_tcp_tw_reuse: false
         - name: (i) the drop-in and the module file are gone
           assert:
             that:
