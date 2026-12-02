@@ -14,8 +14,10 @@
 #   - the front server that runs stays (nginx is never swapped to Caddy), from
 #     the role's own configuration, for FCP's origin name (its certificate is
 #     kept);
-#   - FCP knows the node under that name, in that mode, and, where its view
-#     says so, an admin handed it to the node role.
+#   - FCP knows the node under that name, in that mode, its view says an
+#     admin handed it to the node role (an FCP whose view has no `takeover`
+#     cannot take a node over), and the addresses this run would report are
+#     the ones FCP takes it over from.
 # Each is checked here, every problem named at once, and the run stops before
 # anything changes. FCP itself refuses the enrollment of another machine
 # (servers.takeover_mismatch) or of a node not handed over
@@ -35,6 +37,22 @@
     - _takeover | bool
     - (_takeover_given_name | length > 0) or (_takeover_persisted.node_name | length > 0)
 
+# Read only (network facts): what the enrollment would report, so an address
+# FCP would refuse (servers.takeover_mismatch) stops the run before any write.
+- name: Detect the public addresses (what the enrollment would report)
+  include_tasks: setup/public_addresses.yml
+  when: _takeover | bool
+
+- name: Resolve the management address
+  include_tasks: providers/remnawave/resolve_node_address.yml
+  vars:
+    remnawave_node_address: "{{ node_management_address }}"
+    remnawave_node_address_fallback: "{{ _public_v4 }}"
+    remnawave_node_address_interface: "{{ node_address_interface }}"
+    remnawave_node_address_family: "{{ node_address_family }}"
+    remnawave_node_port: 2222
+  when: _takeover | bool
+
 - name: Gather what the checks read
   set_fact:
     _takeover_inputs:
@@ -53,6 +71,9 @@
       nginx_conf: "{{ remnawave_nginx_conf }}"
       fcp: "{{ _takeover_fcp | default({'checked': false}) }}"
       origin_hostname: "{{ ((_takeover_fcp | default({})).view | default({}) or {}).origin.hostname | default('') or '' }}"
+      observed:
+        management: "{{ remnawave_node_address_effective | default('') if (_takeover | bool) else '' }}"
+        public_v4: "{{ _public_v4 | default('') if (_takeover | bool) else '' }}"
 
 - name: Work out what stops the takeover
   set_fact:

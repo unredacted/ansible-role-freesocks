@@ -5,8 +5,8 @@
       {id, name, image, running, project, working_dir, config_files,
        node_port, role_layout}: never a secret. A node container is one whose
       image matches image_regex or whose name is container_name. role_layout:
-      the role's own compose project (its working directory is install_dir),
-      which the role's `docker compose up` recreates in place; any other node
+      the role's own compose project (its working directory is install_dir
+      and its project the name compose gives that directory), which the role's `docker compose up` recreates in place; any other node
       container is in the way of the role's and is removed.
   fcp_takeover_secret(inspects, image_regex, container_name)
       The panel's node secret the node runs with: SECRET_KEY of the RUNNING
@@ -17,9 +17,10 @@
       role's configuration: its server_name) or caddy (the Caddyfile's first
       site address), or "" when there is none or more than one.
   fcp_compose_lines(text)
-      A compose file's lines, stripped, with the node secret's value masked,
-      blank lines and comments dropped, so two files compare (whatever their
-      indentation) without either secret.
+      A compose file's lines, stripped, blank lines and comments dropped, every
+      line that names SECRET_KEY cut after the name and every long base64 run
+      masked, so two files compare (whatever their indentation or YAML form)
+      and a report never carries the secret.
 """
 
 import os
@@ -27,7 +28,12 @@ import re
 
 _SITE = re.compile(r"^(?:https://)?([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?::[0-9]+)?\s*[,{]")
 _SERVER_NAME = re.compile(r"^\s*server_name\s+([^;]+);")
-_SECRET = re.compile(r"^(\s*-?\s*SECRET_KEY\s*[=:]\s*).*$")
+# Any line that names the secret, in any YAML form (`- SECRET_KEY=…`,
+# `- "SECRET_KEY=…"`, `SECRET_KEY: …`, `environment: {SECRET_KEY: …}`): kept
+# only up to the name. Any long base64 run (a secret on a line of its own, a
+# folded value) is masked too.
+_SECRET = re.compile(r"SECRET_KEY.*$", re.IGNORECASE)
+_LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{64,}")
 
 
 def _container(item):
@@ -63,6 +69,13 @@ def _unquote(value):
     return value
 
 
+def _project_name(install_dir):
+    """The project name `docker compose` gives the role's file: its directory's
+    name, lowercased, every character but a-z, 0-9, - and _ dropped."""
+    name = re.sub(r"[^a-z0-9_-]", "", os.path.basename(_norm(install_dir)).lower())
+    return re.sub(r"^[^a-z0-9]+", "", name)
+
+
 def fcp_takeover_nodes(inspects, install_dir, image_regex, container_name="remnanode"):
     nodes = []
     for item in inspects or []:
@@ -82,7 +95,11 @@ def fcp_takeover_nodes(inspects, install_dir, image_regex, container_name="remna
             "working_dir": working_dir,
             "config_files": [f for f in labels.get("com.docker.compose.project.config_files", "").split(",") if f],
             "node_port": int(port) if port.isdigit() else None,
-            "role_layout": bool(working_dir) and _norm(working_dir) == _norm(install_dir),
+            # The role's own project: started from the install directory AND
+            # under the name compose gives it there (`-p` or a top-level
+            # `name:` makes another project, which compose up would not adopt).
+            "role_layout": (bool(working_dir) and _norm(working_dir) == _norm(install_dir)
+                            and labels.get("com.docker.compose.project", "") == _project_name(install_dir)),
         })
     return nodes
 
@@ -119,7 +136,8 @@ def fcp_compose_lines(text):
     for line in str(text or "").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        out.append(_SECRET.sub(lambda m: m.group(1) + "<node secret>", line.strip()))
+        line = _SECRET.sub("SECRET_KEY=<node secret>", line.strip())
+        out.append(_LONG_TOKEN.sub("<masked>", line))
     return out
 
 
@@ -138,8 +156,8 @@ def fcp_takeover_problems(f):
        asked yet), origin_hostname (FCP's: the view's, or the bootstrap
        answer's once there is one; "" for a node with no ingress),
        front_node (FCP's answer says the node has an ingress; None: unknown),
-       observed {management, public_v4} (the preview: what the enrollment
-       would report; the real run leaves it to FCP's refusal).
+       observed {management, public_v4} (what the enrollment would report,
+       compared with what FCP's view says it takes the node over from).
     """
     out = []
     docker = f.get("docker") or {}
@@ -195,6 +213,10 @@ def fcp_takeover_problems(f):
             given_mode = f.get("given_mode") or persisted.get("node_mode")
             if given_mode and mode and mode != given_mode:
                 out.append('FCP has "%s" serving %s, not %s: pass -e node_mode=%s.' % (name, mode, given_mode, mode))
+            if "takeover" not in view and not enrolled:
+                out.append('This FCP does not hand adopted nodes to the node role (its view of "%s" carries '
+                           "no takeover): it would refuse the enrollment (servers.node_adopted). Update FCP "
+                           "first." % name)
             if "takeover" in view and not enrolled:
                 t = view.get("takeover") or {}
                 if t.get("state") not in ("awaiting_role", "enrolled", "done"):
@@ -334,7 +356,13 @@ def fcp_takeover_report(r):
     ports = [("%s/%s" % (p.get("port"), p.get("protocol", "tcp"))) for p in ((view or {}).get("firewall") or {}).get("ports", [])]
     obj = {"ufw": "/etc/ufw/applications.d/freesocks-fcp", "firewalld": "/etc/firewalld/services/freesocks-fcp.xml",
            "nftables": st.get("nftables_file")}.get(backend)
-    if backend == "none":
+    wired = r.get("nft_wired") or {}
+    if backend == "nftables" and not wired.get("tcp"):
+        add("Firewall (nftables): the role writes its set file %s, but the ruleset does not accept the set "
+            "(no `tcp dport @freesocks_fcp accept` in /etc/nftables.conf or /etc/nftables.d): %s." % (
+                obj, "the real run stops there" if r.get("firewall_backend") == "nftables"
+                else "nothing is let in and no port is reported, so a port change waits on this node"))
+    elif backend == "none":
         add("Firewall: none found: the role writes no rule; FCP's ports (%s) are reported only as far as "
             "fcp_firewall_assume_open vouches." % (", ".join(ports) or "none listed"))
     else:
@@ -345,11 +373,17 @@ def fcp_takeover_report(r):
     front_node = bool(origin)
     running = front.get("running")
     if front_node:
+        drop = r.get("nginx_dropin") or {}
+        restart = running == "nginx" and drop.get("checked") and not (drop.get("exists") and drop.get("same"))
         if running in ("nginx", "caddy"):
             add("Front server: %s runs and is KEPT (%s), serving %s; its configuration is rendered from FCP's "
-                "routes (a reload, no session drop) and its certificate %s." % (
+                "routes (%s) and its certificate %s." % (
                     running, "the role's configuration" if front.get("role_config") else "NOT the role's configuration",
                     front.get("hostname") or "?",
+                    ("nginx RESTARTS once, so its open sessions drop once: the role's unit drop-in "
+                     "/etc/systemd/system/nginx.service.d/freesocks.conf is %s" % (
+                         "written" if not drop.get("exists") else "changed"))
+                    if restart else "a reload at most, no session drop",
                     "is kept (same name)" if front.get("certificate") and front.get("hostname") == origin
                     else "is taken anew (none found for %s)" % origin))
         else:
@@ -388,8 +422,13 @@ def fcp_takeover_report(r):
 
     # --- packages
     missing = [p for p in BASE_PACKAGES if p not in packages]
-    if not ({"docker-ce", "docker.io"} & packages):
-        missing += DOCKER_PACKAGES
+    # setup/docker.yml installs Docker's own packages (and repository) unless
+    # `docker compose version` works: the docker CLI AND its Compose v2 plugin.
+    bins = r.get("docker_bins") or {}
+    has_docker = any(v for k, v in bins.items() if k.endswith("/bin/docker"))
+    has_compose = any(v for k, v in bins.items() if k.endswith("/docker-compose"))
+    if not (has_docker and has_compose):
+        missing += DOCKER_PACKAGES + ["(and Docker's apt repository: no docker CLI with its Compose v2 plugin here)"]
     if front_node and running not in ("nginx", "caddy"):
         missing += ["nginx", "nginx-module-acme"] if front.get("server") == "nginx" else ["caddy"]
     add("Packages: %s." % ("would install " + ", ".join(missing) if missing else "nothing to install"))

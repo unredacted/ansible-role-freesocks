@@ -112,6 +112,94 @@
   become: "{{ _fcp_become | default(true) }}"
   when: _takeover_front_running == 'nginx'
 
+# Where the docker CLI looks for the Compose v2 plugin: setup/docker.yml installs
+# Docker's own packages when `docker compose version` fails, whatever the
+# docker.io package says.
+- name: Look for docker and its Compose v2 plugin
+  stat:
+    path: "{{ _takeover_root }}{{ item }}"
+  loop:
+    - /usr/bin/docker
+    - /usr/libexec/docker/cli-plugins/docker-compose
+    - /usr/lib/docker/cli-plugins/docker-compose
+    - /usr/local/libexec/docker/cli-plugins/docker-compose
+    - /usr/local/lib/docker/cli-plugins/docker-compose
+    - /root/.docker/cli-plugins/docker-compose
+  register: _preview_docker_bins
+  become: "{{ _fcp_become | default(true) }}"
+
+# nftables: the role's set only lets anything in once the operator's ruleset
+# accepts it (setup/firewall/nftables.yml reads the live ruleset with `nft`,
+# which a preview does not run): the ruleset files are searched instead.
+- name: Read the nftables ruleset
+  slurp:
+    src: "{{ _takeover_root }}/etc/nftables.conf"
+  register: _preview_nft_conf
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Find the ruleset's other files
+  find:
+    paths: "{{ _takeover_root }}/etc/nftables.d"
+  register: _preview_nft_dir
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Read them
+  slurp:
+    src: "{{ item }}"
+  loop: "{{ _preview_nft_dir.files | default([]) | map(attribute='path') | list }}"
+  register: _preview_nft_more
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Note whether the ruleset accepts the role's sets
+  set_fact:
+    _preview_nft_text: >-
+      {{ ([_preview_nft_conf] + (_preview_nft_more.results | default([])))
+         | selectattr('content', 'defined') | map(attribute='content') | map('b64decode') | join('\n') }}
+
+# nginx: a changed unit drop-in restarts nginx (setup/nginx.yml), which drops
+# its sessions; only a changed configuration is a reload. The drop-in carries
+# the file limit nginx.yml sizes from the machine: worked out the same way.
+- name: Read the machine's size (nginx front)
+  setup:
+    gather_subset: ['!all', '!min', 'hardware']
+  when:
+    - _takeover_front_running == 'nginx'
+    - ansible_memtotal_mb is not defined
+
+- name: Read the kernel's per-process file limit and the nginx unit drop-in
+  slurp:
+    src: "{{ item }}"
+  loop:
+    - "{{ _takeover_root }}/proc/sys/fs/nr_open"
+    - "{{ _takeover_root }}/etc/systemd/system/nginx.service.d/freesocks.conf"
+  register: _preview_nginx_unit
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+  when: _takeover_front_running == 'nginx'
+
+- name: Size nginx's workers as the real run would
+  set_fact:
+    _preview_nginx_conns: >-
+      {{ [16384, ((((remnawave_nginx_max_connections | int) if (remnawave_nginx_max_connections | string | length > 0)
+                    else (ansible_memtotal_mb | default(1024) | int) * 32) * 1.25)
+                  / ([ansible_processor_vcpus | default(1) | int, 1] | max)) | round(0, 'ceil') | int] | max }}
+  when: _takeover_front_running == 'nginx'
+
+- name: Render the drop-in the real run would write
+  set_fact:
+    _preview_nginx_dropin_now: >-
+      {{ (_preview_nginx_unit.results[1].content | b64decode)
+         if (_preview_nginx_unit.results[1].content is defined) else '' }}
+    _preview_nginx_dropin_new: >-
+      {{ lookup('ansible.builtin.template', 'nginx/nginx-service-override.conf.j2',
+                template_vars={'nginx_worker_rlimit_nofile':
+                  [(_preview_nginx_conns | int) + 4096,
+                   (_preview_nginx_unit.results[0].content | default('') | b64decode | trim) or 1048576] | map('int') | min}) }}
+  when: _takeover_front_running == 'nginx'
+
 # --- the compose file ------------------------------------------------------------------
 
 - name: Pick the compose file the node runs from now
@@ -186,6 +274,23 @@
           'observed': {'management': remnawave_node_address_effective | default(''), 'public_v4': _public_v4 | default('')}}
          | fcp_takeover_problems }}
 
+# The real run fails closed on an explicit nftables backend whose ruleset does
+# not accept the role's set (setup/firewall/nftables.yml).
+- name: Add an nftables ruleset that does not accept the role's sets
+  set_fact:
+    _takeover_problems: >-
+      {{ _takeover_problems + ['fcp_firewall_backend is nftables and the ruleset (' ~ _takeover_root
+         ~ '/etc/nftables.conf, /etc/nftables.d) does not accept the role\'s ' ~ ('set' if _preview_nft_no_tcp else 'UDP set')
+         ~ ': add `tcp dport @freesocks_fcp accept` and `udp dport @freesocks_fcp_udp accept` to its input chain first.'] }}
+  vars:
+    _preview_nft_no_tcp: "{{ _preview_nft_text is not search('tcp dport @freesocks_fcp accept') }}"
+  when:
+    - fcp_firewall_backend == 'nftables'
+    - _preview_nft_text is not search('tcp dport @freesocks_fcp accept')
+      or ((((_takeover_fcp.view | default({}) or {}).firewall | default({})).ports | default([])
+           | selectattr('protocol', 'defined') | selectattr('protocol', 'equalto', 'udp') | list | length > 0)
+          and _preview_nft_text is not search('udp dport @freesocks_fcp_udp accept'))
+
 - name: Write the report
   set_fact:
     _takeover_report: >-
@@ -204,6 +309,12 @@
           'ufw_enabled': ((_preview_ufw_conf.content | default('') | b64decode) is search('(?m)^ENABLED=yes')),
           'services': _takeover_services | default({}),
           'firewall_backend': fcp_firewall_backend,
+          'docker_bins': dict(_preview_docker_bins.results | map(attribute='item') | zip(_preview_docker_bins.results | map(attribute='stat.exists'))),
+          'nft_wired': {'tcp': _preview_nft_text is search('tcp dport @freesocks_fcp accept'),
+                        'udp': _preview_nft_text is search('udp dport @freesocks_fcp_udp accept')},
+          'nginx_dropin': {'checked': _takeover_front_running == 'nginx',
+                           'exists': (_preview_nginx_dropin_now | default('') | length) > 0,
+                           'same': (_preview_nginx_dropin_now | default('')) == (_preview_nginx_dropin_new | default(''))},
           'front': {'running': _takeover_front_running, 'server': remnawave_front_server,
                     'role_config': _takeover_front_role_config | bool, 'hostname': _takeover_front_hostname,
                     'certificate': ((_preview_caddy_cert.matched | default(0)) > 0)

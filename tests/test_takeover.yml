@@ -11,10 +11,12 @@
 #   (c) the front server is kept: nginx serves the node and the inventory says
 #       caddy: stopped before any write; (c2) nginx serves another origin name
 #       than FCP's: stopped (its certificate would not be kept);
-#   (d) an FCP whose view does not say: the enrollment is refused
-#       (servers.node_adopted) and the run stops with the button to press;
-#   (e) handed over, but the run reports another management address: refused
-#       (servers.takeover_mismatch) with FCP's own words; nothing on the machine;
+#   (d) an FCP whose view does not say (it cannot take a node over): stopped
+#       before any write; (d2) the enrollment itself refused
+#       (servers.node_adopted) with the button to press;
+#   (e) handed over, but the run would report another management address than
+#       the one FCP's view names: stopped before any write, naming it; (e2) the
+#       enrollment itself refused (servers.takeover_mismatch) in FCP's words;
 #   (f) handed over, the same machine: enrolled under the adopted name, the
 #       panel node's current port (2223) and the node's own secret kept, the
 #       old container stopped and removed ONCE, its compose file set aside, the
@@ -22,8 +24,11 @@
 #   (g) the next run is an ordinary deploy: nothing inspected or removed, the
 #       compose file unchanged;
 #   (h) a v1-era layout (the role's compose project in the install directory,
-#       a purpose file): nothing removed, compose rewrites it (one recreate),
-#       the purpose file goes once FCP accepted the mode.
+#       a purpose file): left to compose, which rewrites it (one recreate);
+#       a stopped leftover of the same directory under another project name
+#       is removed (compose would not adopt it), the install directory's own
+#       compose file is not set aside; the purpose file goes once FCP
+#       accepted the mode.
 #
 # Run: ansible-playbook tests/test_takeover.yml
 - hosts: localhost
@@ -196,8 +201,8 @@
           set_fact:
             node_name: amber-tide-reef
             node_mode: freedom-ws
-            remnawave_node_address_effective: "100.64.0.9"
-            _public_v4: "203.0.113.20"
+            node_management_address: "100.64.0.9"
+            node_public_address: "203.0.113.20"
 
         # (a) not handed over, and the view says so
         - name: (a) run
@@ -290,7 +295,7 @@
             regexp: 'other\.origin\.example'
             replace: amber.origin.example
 
-        # (d) an FCP whose view says nothing of a takeover, not handed over
+        # (d) an FCP whose view says nothing of a takeover: it cannot take a node over
         - name: (d) FCP neither hands it over nor says so
           uri:
             url: "{{ _mock }}/__takeover"
@@ -301,26 +306,51 @@
         - name: (d) run
           include_tasks: takeover_run.yml
 
-        - name: (d) read FCP
+        - name: (d) assert it stopped before any write
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('This FCP does not hand adopted nodes to the node role')
+              - not (remnawave_node_install_dir ~ '/.node_name') is exists
+            success_msg: "an FCP that cannot take a node over: stopped before any write."
+
+        # (d2) FCP refuses the enrollment itself (the guard bypassed): the button to press
+        - name: (d2) enroll straight away
+          block:
+            - name: (d2) enroll
+              include_role:
+                name: ansible-role-freesocks
+                tasks_from: providers/fcp/register_node.yml
+            - name: (d2) it should have failed
+              set_fact:
+                _d2_msg: ""
+          rescue:
+            - name: (d2) keep what stopped it
+              set_fact:
+                _d2_msg: "{{ ansible_failed_result.msg }}"
+
+        - name: (d2) read FCP
           uri:
             url: "{{ _mock }}/__state"
           register: _st
 
-        - name: (d) assert the enrollment was refused with the button to press
+        - name: (d2) assert the enrollment was refused with the button to press
           assert:
             that:
-              - _run_failed
-              - (_run_msg | string) is search('servers.node_adopted')
-              - (_run_msg | string) is search('Hand this node to the node role')
-              - not (remnawave_node_install_dir ~ '/.node_mode') is exists
+              - (_d2_msg | string) is search('servers.node_adopted')
+              - (_d2_msg | string) is search('Hand this node to the node role')
               - _st.json.nodes['panel-t/amber-tide-reef'].takeover.state == 'none'
               - _st.json.secrets_served == 0
             success_msg: "FCP refused the enrollment (servers.node_adopted); the message says what to press."
 
-        # (e) handed over, another management address
-        - name: (e) handed over; the run reports another management address
+        - name: (d2) count FCP's writes so far
           set_fact:
-            remnawave_node_address_effective: "100.64.0.99"
+            _writes_d2: "{{ _st.json.requests | rejectattr('method', 'equalto', 'GET') | rejectattr('path', 'search', '^/__') | list | length }}"
+
+        # (e) handed over, another management address
+        - name: (e) handed over; the run would report another management address
+          set_fact:
+            node_management_address: "100.64.0.99"
 
         - name: (e) the button
           uri:
@@ -338,22 +368,52 @@
           register: _st
           loop: ["{{ _mock }}", "{{ _docker }}"]
 
-        - name: (e) assert FCP refused another machine
+        - name: (e) assert it stopped before any write, naming the address FCP takes
           assert:
             that:
               - _run_failed
-              - (_run_msg | string) is search('servers.takeover_mismatch')
-              - (_run_msg | string) is search('not the machine the node was adopted with')
-              - _st.results[0].json.nodes['panel-t/amber-tide-reef'].takeover.state == 'awaiting_role'
-              - _st.results[0].json.secrets_served == 0
+              - (_run_msg | string) is search('FCP takes the node over only from 100.64.0.9, and this run would report 100.64.0.99')
+              - (_run_msg | string) is search('node_management_address=100.64.0.9')
+              - _st.results[0].json.requests | rejectattr('method', 'equalto', 'GET') | rejectattr('path', 'search', '^/__') | list | length == _writes_d2 | int
               - _st.results[1].json.container_ops | length == 0
-              - not (remnawave_node_install_dir ~ '/docker-compose.yml') is exists
-            success_msg: "another machine: refused (servers.takeover_mismatch), nothing changed."
+              - not (remnawave_node_install_dir ~ '/.node_name') is exists
+            success_msg: "another management address: stopped before any write, naming the one FCP takes."
+
+        # (e2) FCP refuses another machine itself (the guard bypassed)
+        - name: (e2) enroll straight away
+          block:
+            - name: (e2) enroll
+              include_role:
+                name: ansible-role-freesocks
+                tasks_from: providers/fcp/register_node.yml
+              vars:
+                remnawave_node_address_effective: "100.64.0.99"
+            - name: (e2) it should have failed
+              set_fact:
+                _e2_msg: ""
+          rescue:
+            - name: (e2) keep what stopped it
+              set_fact:
+                _e2_msg: "{{ ansible_failed_result.msg }}"
+
+        - name: (e2) read FCP
+          uri:
+            url: "{{ _mock }}/__state"
+          register: _st
+
+        - name: (e2) assert FCP refused another machine
+          assert:
+            that:
+              - (_e2_msg | string) is search('servers.takeover_mismatch')
+              - (_e2_msg | string) is search('not the machine the node was adopted with')
+              - _st.json.nodes['panel-t/amber-tide-reef'].takeover.state == 'awaiting_role'
+              - _st.json.secrets_served == 0
+            success_msg: "another machine: FCP refused it (servers.takeover_mismatch), and said why."
 
         # (f) the same machine
         - name: (f) the same machine
           set_fact:
-            remnawave_node_address_effective: "100.64.0.9"
+            node_management_address: "100.64.0.9"
 
         - name: (f) run
           include_tasks: takeover_run.yml
@@ -499,6 +559,15 @@
                     com.docker.compose.project: remnanode
                     com.docker.compose.project.working_dir: "{{ remnawave_node_install_dir }}"
                     com.docker.compose.project.config_files: "{{ remnawave_node_install_dir }}/docker-compose.yml"
+                # A leftover from the same directory under another project
+                # name (`docker compose -p`): compose would not adopt it.
+                - Name: remnanode-custom
+                  Image: "remnawave/node:1.5.0"
+                  State: exited
+                  Labels:
+                    com.docker.compose.project: custom
+                    com.docker.compose.project.working_dir: "{{ remnawave_node_install_dir }}"
+                    com.docker.compose.project.config_files: "{{ remnawave_node_install_dir }}/docker-compose.yml"
           no_log: true
 
         - name: (h) FCP adopted it and an admin handed it over
@@ -526,8 +595,9 @@
             that:
               - not _run_failed
               - _takeover | bool
-              - _takeover_nodes | map(attribute='role_layout') | list == [true]
-              - _st.json.container_ops | length == 0
+              - _takeover_nodes | selectattr('role_layout') | map(attribute='name') | list == ['remnanode']
+              - "_st.json.container_ops == [{'op': 'remove', 'name': 'remnanode-custom'}]"
+              - (remnawave_node_install_dir ~ '/docker-compose.yml') is exists
               - compose_template.changed | bool
               - "'image: remnawave/node:3.4.2' in lookup('file', remnawave_node_install_dir ~ '/docker-compose.yml')"
               - not (remnawave_node_install_dir ~ '/.node_purpose') is exists

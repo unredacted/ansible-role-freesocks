@@ -14,9 +14,11 @@
 #   (b2) handed over, but the run would report another management address
 #       than the one FCP compares: the preview fails naming the one to set;
 #   (c) handed over: the preview succeeds and ends the host (nothing after it
-#       runs), its report naming the compose change (port, image), the old
-#       container's removal, the front kept on nginx with its certificate,
-#       the firewall, the kernel settings, the packages and WARP;
+#       runs), its report naming the compose change (port, image; the node
+#       secret, written `- "SECRET_KEY=…"`, never shown), the old container's
+#       removal, the front kept on nginx with its certificate and the restart
+#       its missing unit drop-in costs, the firewall, the kernel settings, the
+#       packages (Docker and its Compose plugin found) and WARP;
 #   (d) across both: FCP got GETs only (no PUT, bootstrap, applied), Docker no
 #       container write, and every file under the scratch machine is exactly
 #       what it was (content and modification time).
@@ -100,6 +102,9 @@
         - "{{ _root }}/var/lib/nginx-acme/freesocks"
         - "{{ _root }}/proc/sys/net/core"
         - "{{ _root }}/proc/sys/net/ipv4"
+        - "{{ _root }}/proc/sys/fs"
+        - "{{ _root }}/usr/bin"
+        - "{{ _root }}/usr/libexec/docker/cli-plugins"
 
     - name: Write the machine's files
       copy:
@@ -117,7 +122,7 @@
                 restart: always
                 environment:
                   - NODE_PORT=2223
-                  - SECRET_KEY="not-a-real-secret"
+                  - "SECRET_KEY=not-a-real-secret"
         - path: "{{ _root }}/etc/nginx/freesocks/nginx.conf"
           content: |
             http {
@@ -134,6 +139,9 @@
         - {path: "{{ _root }}/proc/sys/net/ipv4/tcp_congestion_control", content: "cubic\n"}
         - {path: "{{ _root }}/proc/sys/net/core/default_qdisc", content: "pfifo_fast\n"}
         - {path: "{{ _root }}/proc/sys/net/ipv4/tcp_tw_reuse", content: "2\n"}
+        - {path: "{{ _root }}/proc/sys/fs/nr_open", content: "1048576\n"}
+        - {path: "{{ _root }}/usr/bin/docker", content: "docker\n"}
+        - {path: "{{ _root }}/usr/libexec/docker/cli-plugins/docker-compose", content: "compose\n"}
       loop_control:
         label: "{{ item.path | basename }}"
 
@@ -300,7 +308,8 @@
               - _r is search('tcp_congestion_control cubic -> bbr')
               - _r is search('tcp_tw_reuse 2 -> 1')
               - _r is search('rmem_max 212992 -> 16777216')
-              - _r is search('Packages. would install expect')
+              - _r is search('Packages. would install expect[.]')
+              - _r is search('nginx RESTARTS once, so its open sessions drop once. the role.s unit drop-in /etc/systemd/system/nginx.service.d/freesocks.conf is written')
               - _r is search('WARP egress. decided by FCP.s bootstrap answer')
               - _r is search('Nothing stops the real run')
             fail_msg: "{{ _takeover_report }}"
@@ -320,7 +329,7 @@
               - _before.files | map(attribute='path') | sort == _after.files | map(attribute='path') | sort
               - _before.files | sort(attribute='path') | map(attribute='checksum') | list == _after.files | sort(attribute='path') | map(attribute='checksum') | list
               - _before.files | sort(attribute='path') | map(attribute='mtime') | list == _after.files | sort(attribute='path') | map(attribute='mtime') | list
-              - _before.files | length >= 9
+              - _before.files | length >= 12
             success_msg: "both previews: GETs only to FCP, no container write, every file as it was."
           vars:
             _fcp_calls: "{{ _st.results[0].json.requests | rejectattr('path', 'search', '^/__') | list }}"
