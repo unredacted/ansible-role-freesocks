@@ -1,0 +1,29 @@
+# Managed by ansible-role-freesocks.
+#
+# warp-svc in local proxy mode: it makes no TUN device, no routes and no DNS
+# changes, and only listens on 127.0.0.1; it keeps its registration and
+# settings in /var/lib/cloudflare-warp, its logs in /var/log/cloudflare-warp
+# and its control socket in /run/cloudflare-warp. The rest confines it.
+#
+# Not set until measured on a node (they could stop the client): a
+# capability bounding set, PrivateDevices (/dev/net/tun), a system call
+# filter and RestrictAddressFamilies (it reads the routes over netlink).
+[Service]
+LimitNOFILE={{ freesocks_warp_limit_nofile }}
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/cloudflare-warp -/var/log/cloudflare-warp /run
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native

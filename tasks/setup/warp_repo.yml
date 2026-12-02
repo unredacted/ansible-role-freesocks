@@ -1,0 +1,62 @@
+---
+# tasks/setup/warp_repo.yml - Cloudflare's apt repository for the WARP client:
+# its signing key (checked against the published fingerprint), the repository,
+# and unattended-upgrades for it. Included by warp.yml; on its own it installs
+# nothing. Debian has no package of the same name, so no pin is needed.
+
+- name: Ensure /etc/apt/keyrings exists
+  file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
+  become: yes
+
+- name: Download Cloudflare's package signing key
+  get_url:
+    url: "{{ freesocks_warp_signing_key_url }}"
+    dest: /etc/apt/keyrings/cloudflare-warp-archive-keyring.asc
+    mode: '0644'
+    force: no
+  become: yes
+
+# Only the fingerprint records of the PRIMARY keys (the `fpr` line right after
+# each `pub` line), field 10 exactly: a fingerprint written into a user ID or
+# another field never counts. Every primary key in the file must be one of
+# the listed keys, so an extra key added beside them is refused too (APT
+# would trust it for this repository).
+- name: Read the signing keys' fingerprints
+  shell: >-
+    set -o pipefail;
+    gpg --show-keys --with-colons /etc/apt/keyrings/cloudflare-warp-archive-keyring.asc
+    | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }'
+  args:
+    executable: /bin/bash
+  register: _warp_key
+  changed_when: false
+
+- name: Assert they are Cloudflare's keys, and only those
+  assert:
+    that:
+      - _warp_key.stdout_lines | length > 0
+      - _warp_key.stdout_lines | difference(freesocks_warp_signing_key_fingerprints) | length == 0
+    fail_msg: >-
+      /etc/apt/keyrings/cloudflare-warp-archive-keyring.asc holds keys that are
+      not in freesocks_warp_signing_key_fingerprints
+      ({{ _warp_key.stdout_lines | difference(freesocks_warp_signing_key_fingerprints) | join(', ') or 'none at all' }}):
+      remove it and run again. If Cloudflare rotated its key, compare the new
+      one with https://pkg.cloudflareclient.com/ and add its fingerprint.
+
+- name: Add Cloudflare's apt repository
+  apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/cloudflare-warp-archive-keyring.asc] {{ freesocks_warp_apt_repo }} {{ ansible_distribution_release }} main"
+    filename: cloudflare-client
+    state: present
+    update_cache: yes
+  become: yes
+
+- name: Let unattended-upgrades install Cloudflare's releases
+  template:
+    src: warp/unattended-upgrades.j2
+    dest: /etc/apt/apt.conf.d/52freesocks-warp
+    mode: '0644'
+  become: yes

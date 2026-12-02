@@ -1,0 +1,76 @@
+---
+# tasks/setup/warp.yml - the WARP egress proxy on a Freedom node (FCP asked for
+# it: the bootstrap answer carries `egress.warp`, and freesocks_warp_egress is
+# not off). FCP owns the Xray routing that sends chosen sites through it; the
+# role provides the proxy only:
+#
+#   Cloudflare's client from its signed apt repository (warp_repo.yml), warp-svc
+#   confined by a unit drop-in, then warp_configure.yml: one free registration
+#   per node (made once, kept across runs), MASQUE, local proxy mode on
+#   127.0.0.1 at FCP's port, connected; the port must be warp-svc's and on
+#   loopback only, and the proxy must answer `warp=on` before the run reports
+#   it ready (_warp_report, sent by providers/fcp/applied.yml as egressWarp).
+#
+# A proxy that is up but not through WARP is reported ready false and the run
+# goes on: FCP will not turn the route on for this backend. A proxy listening
+# anywhere but loopback stops warp-svc and the play.
+
+- name: Set the port FCP named
+  set_fact:
+    _warp_port: "{{ _fcp_bootstrap.egress.warp.port | default(40000) | int }}"
+
+- name: Assert the port is usable
+  assert:
+    that:
+      - _warp_port | int >= 1024
+      - _warp_port | int <= 65535
+      - _warp_port | int != _fcp_bootstrap.nodePort | int
+    fail_msg: "FCP named an unusable WARP proxy port ({{ _fcp_bootstrap.egress.warp.port | default('none') }})"
+
+- name: Add Cloudflare's apt repository
+  include_tasks: setup/warp_repo.yml
+
+# warp_absent.yml masks the unit on a node FCP stopped asking for; the
+# package's postinst starts warp-svc on an install or upgrade.
+- name: Unmask warp-svc
+  systemd:
+    name: warp-svc
+    masked: no
+  become: yes
+  failed_when: false
+
+- name: Install the WARP client
+  apt:
+    name: "{{ freesocks_warp_package }}"
+    state: present
+    install_recommends: no
+  become: yes
+
+- name: Ensure the unit drop-in directory
+  file:
+    path: /etc/systemd/system/warp-svc.service.d
+    state: directory
+    mode: '0755'
+  become: yes
+
+- name: Confine warp-svc
+  template:
+    src: warp/warp-svc-override.conf.j2
+    dest: /etc/systemd/system/warp-svc.service.d/freesocks.conf
+    mode: '0644'
+  become: yes
+  register: _warp_dropin
+
+# Open proxied sessions drop; Xray's balancer sends new ones DIRECT until the
+# proxy answers again.
+- name: Restart warp-svc with the drop-in
+  systemd:
+    name: warp-svc
+    state: restarted
+    enabled: yes
+    daemon_reload: yes
+  become: yes
+  when: _warp_dropin is changed
+
+- name: Register, configure and connect WARP
+  include_tasks: setup/warp_configure.yml

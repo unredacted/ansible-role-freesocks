@@ -1,0 +1,218 @@
+---
+# tests/test_warp_report.yml
+#
+# Offline test of the WARP egress contract against tests/mock_fcp.py:
+#   (a) a Freedom node of a backend that does not provision WARP egress: no
+#       `egress` kept from the bootstrap answer, no egressWarp in the report;
+#   (b) provisioned: the bootstrap answer's egress.warp is kept, and the
+#       report answers egressWarp {ready, port} as a JSON bool and number;
+#   (c) a proxy that is not ready is reported ready false;
+#   (d) freesocks_warp_egress off: ready false whatever an earlier step set,
+#       and (b0) on a node that never set the proxy up;
+#   (e) a Privacy node of the same backend never gets egress, nor reports it;
+#   (f) the mock refuses a report whose egressWarp is not {ready, port}.
+#
+# Run: ansible-playbook tests/test_warp_report.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _port: 8830
+    _mock: "http://127.0.0.1:8830"
+    fcp_api_url: "http://127.0.0.1:8830"
+    fcp_api_token: "fsv1_test_token_for_the_mock"
+    fcp_remnawave_panel_slug: "panel-a"
+    fcp_role_contract_version: 2
+    fcp_registration_retries: 3
+    fcp_registration_delay: 0
+    fcp_wait_machine_ready: false
+    fcp_firewall_backend: none
+    fcp_firewall_assume_open: true
+    node_mode: freedom-reality
+    node_name: "amber-otter-cove"
+    node_machine_name: ""
+    node_label: ""
+    node_origin_hostname: ""
+    remnawave_node_install_dir: "{{ playbook_dir }}/.warp-report"
+    _fcp_become: false
+    remnawave_node_address_effective: "100.100.64.8"
+    _public_v4: "203.0.113.11"
+    _public_v6: ""
+  tasks:
+    - name: Start the mock FCP
+      command: python3 {{ playbook_dir }}/mock_fcp.py {{ _port }}
+      async: 600
+      poll: 0
+
+    - name: Wait for the mock
+      uri:
+        url: "{{ _mock }}/__state"
+        status_code: 200
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+
+    - block:
+        - name: Create the install dir for the persisted revision
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: directory
+
+        # (a)
+        - name: (a) enroll and bootstrap without WARP egress
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/register_node.yml
+        - name: (a) report
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (a) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (a) no egress, no egressWarp
+          assert:
+            that:
+              - _fcp_bootstrap.egress is none
+              - _state.json.applied_reports[-1].egressWarp is none
+            success_msg: "no egress asked, none reported."
+
+        # (b)
+        - name: (b) the backend provisions WARP egress
+          uri:
+            url: "{{ _mock }}/__egress"
+            method: POST
+            body_format: json
+            body: { enabled: true }
+        - name: (b) bootstrap again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/register_node.yml
+        - name: (b0) off on a node that never set the proxy up
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+          vars:
+            freesocks_warp_egress: "off"
+        - name: (b0) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (b0) ready false on the port FCP named
+          assert:
+            that:
+              - "_state.json.applied_reports[-1].egressWarp == {'ready': false, 'port': 40000}"
+            success_msg: "off with no proxy fact: ready false on FCP's port."
+        - name: (b) the proxy came up (setup/warp.yml's fact)
+          set_fact:
+            _warp_report: { ready: true, port: 40000 }
+        - name: (b) report
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (b) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (b) egress kept; egressWarp reported with JSON types
+          assert:
+            that:
+              - _fcp_bootstrap.egress.warp.port | int == 40000
+              - "_state.json.applied_reports[-1].egressWarp == {'ready': true, 'port': 40000}"
+            success_msg: "egress.warp kept, egressWarp {ready: true, port: 40000} reported."
+
+        # (c)
+        - name: (c) a proxy that is not through WARP
+          set_fact:
+            _warp_report: { ready: false, port: 40000 }
+        - name: (c) report
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (c) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (c) ready false
+          assert:
+            that:
+              - "_state.json.applied_reports[-1].egressWarp == {'ready': false, 'port': 40000}"
+            success_msg: "not ready is reported."
+
+        # (d)
+        - name: (d) the proxy fact says ready, but the inventory turned it off
+          set_fact:
+            _warp_report: { ready: true, port: 40000 }
+        - name: (d) report with freesocks_warp_egress off
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+          vars:
+            freesocks_warp_egress: "off"
+        - name: (d) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (d) ready false on FCP's port
+          assert:
+            that:
+              - "_state.json.applied_reports[-1].egressWarp == {'ready': false, 'port': 40000}"
+            success_msg: "off answers ready false."
+
+        # (e)
+        - name: (e) a Privacy node of the same backend
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/register_node.yml
+          vars:
+            node_mode: privacy-reality
+            node_name: "slate-heron-bay"
+        - name: (e) report
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+          vars:
+            node_name: "slate-heron-bay"
+        - name: (e) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (e) no egress for Privacy
+          assert:
+            that:
+              - _fcp_bootstrap.egress is none
+              - _state.json.applied_reports[-1].name == 'slate-heron-bay'
+              - _state.json.applied_reports[-1].egressWarp is none
+            success_msg: "Privacy never gets WARP egress."
+
+        # (f)
+        - name: (f) a malformed egressWarp
+          uri:
+            url: "{{ _mock }}/api/v1/admin/servers/panel-a/nodes/by-name/amber-otter-cove/applied"
+            method: POST
+            headers: { Authorization: "Bearer {{ fcp_api_token }}" }
+            body_format: json
+            body: { appliedRevision: 1, nodeStarted: true, egressWarp: { ready: "yes", port: 40000 } }
+            status_code: [400]
+            return_content: yes
+          register: _bad
+        - name: (f) refused
+          assert:
+            that:
+              - _bad.json.error.code == 'validation'
+            success_msg: "a malformed egressWarp is refused."
+      always:
+        - name: Stop the mock
+          shell: "pkill -f '[m]ock_fcp.py {{ _port }}' || true"
+        - name: Remove the install dir
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: absent

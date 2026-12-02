@@ -16,7 +16,10 @@
 #   _fcp_view          the node's view (registration, stage, origin, firewall)
 #   _fcp_bootstrap     machineRevision, nodePort, ingress, origin, and firewall:
 #                      the ports the node's firewall must let in, or none from
-#                      an FCP that predates the firewall acknowledgement
+#                      an FCP that predates the firewall acknowledgement, and
+#                      egress: {warp: {port}} for a Freedom node FCP provisions
+#                      WARP egress on, none otherwise (or from an FCP that
+#                      predates egress routes)
 #   remnawave_panel_secret_key   (no_log)
 
 - name: Set the FCP node URL
@@ -150,6 +153,7 @@
       ingress: "{{ _fcp_boot.json.ingress }}"
       origin: "{{ _fcp_boot.json.origin }}"
       firewall: "{{ _fcp_boot.json.firewall.ports if (_fcp_boot.json.firewall is defined and _fcp_boot.json.firewall is mapping) else none }}"
+      egress: "{{ _fcp_boot.json.egress if (_fcp_boot.json.egress is defined and _fcp_boot.json.egress is mapping) else none }}"
     remnawave_panel_secret_key: "{{ _fcp_boot.json.secretKey }}"
     cacheable: false
   no_log: true

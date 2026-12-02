@@ -23,6 +23,10 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
                                                                        was sent and is seen
   POST   /__rename {slug, from, to}                                    test hook: an admin
                                                                        renamed the node
+  POST   /__egress {enabled, port?}                                    test hook: the backend
+                                                                       provisions WARP egress
+                                                                       (Freedom nodes' bootstrap
+                                                                       answers carry egress.warp)
 
 Scope rules (convex/httpServers.ts `scopeFor`, lib/adminHttp.ts): a by-name GET
 takes admin:servers:read, admin:servers:write, admin:edges:register or
@@ -41,6 +45,11 @@ not yet settled as `pending`, confirmed or not. An applied report with
 `firewall.ports` confirms this node's waiting changes whose port AND protocol
 it names (an entry without a protocol is TCP only, as FCP reads it); one
 without `firewall` confirms nothing. Reports are kept as keys "<port>/<protocol>".
+
+With WARP egress provisioned (`/__egress`), a Freedom node's bootstrap answer
+carries `egress: {warp: {port}}` (a Privacy node's never does), and an applied
+report may carry `egressWarp: {ready: bool, port: int}`; any other shape is
+refused. Reports keep it as `egressWarp` (None when absent).
 
 A renamed node answers under its old name too (an alias), its view's `name` is
 the new one, and a token bounded to this backend alone gains the new name.
@@ -94,7 +103,8 @@ STATE = {
     "tokens": {},  # token -> {"scopes": [...], "boundary": {...} | None}
     "secrets_served": 0,
     "port_changes": [],  # [{id, key, port, protocol, state: waiting|confirmed|settled}]
-    "applied_reports": [],  # [{name, firewall}]
+    "applied_reports": [],  # [{name, firewall, egressWarp}]
+    "egress": None,  # {"port": 40000} while the backend provisions WARP egress
     "confirmations": [],  # [{id, name, port, protocol}]
     "put_bodies": [],  # [{name, machineName}] (what each enrollment PUT carried)
 }
@@ -161,6 +171,20 @@ def _firewall(i, key):
         "ports": [{"port": p, "protocol": pr, "reason": "serving"} for p, pr in sorted(serving)]
         + [{"port": p, "protocol": pr, "reason": "pending"} for p, pr in sorted(pending)]
     }
+
+
+def _egress_report(body):
+    """The applied report's `egressWarp`: None when absent; raises on a bad shape."""
+    if "egressWarp" not in body:
+        return None
+    e = body["egressWarp"]
+    if not isinstance(e, dict) or set(e) != {"ready", "port"}:
+        raise ValueError("egressWarp")
+    if not isinstance(e["ready"], bool):
+        raise ValueError("egressWarp.ready")
+    if not isinstance(e["port"], int) or isinstance(e["port"], bool):
+        raise ValueError("egressWarp.port")
+    return e
 
 
 def _view(i, key):
@@ -363,6 +387,11 @@ class Handler(BaseHTTPRequestHandler):
                     return True
             self._error(404, "not_found", "no such change")
             return True
+        if self.path == "/__egress":
+            body = self._body()
+            STATE["egress"] = {"port": int(body.get("port") or 40000)} if body.get("enabled") else None
+            self._send(200, {"ok": True, "egress": STATE["egress"]})
+            return True
         if self.path == "/__rename":
             body = self._body()
             slug, old, new = body.get("slug"), body.get("from"), body.get("to")
@@ -430,11 +459,14 @@ class Handler(BaseHTTPRequestHandler):
             }
             if STATE["scenario"] != "old_fcp":
                 answer["firewall"] = _firewall(i, key)
+            if STATE["egress"] and i["mode"]["slug"].startswith("freedom-"):
+                answer["egress"] = {"warp": {"port": STATE["egress"]["port"]}}
             return self._send(200, answer)
         if verb == "applied":
             body = self._body()
             try:
                 reported = _firewall_report(body)
+                egress_warp = _egress_report(body)
             except ValueError as e:
                 return self._error(400, "validation", f"The applied report is not usable: {e}")
             if i["retirement"]:
@@ -446,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(409, "servers.revision_unknown", "Never served")
             if body.get("nodeStarted") is not True:
                 return self._error(400, "validation", "nodeStarted")
-            STATE["applied_reports"].append({"name": i["name"], "firewall": reported})
+            STATE["applied_reports"].append({"name": i["name"], "firewall": reported, "egressWarp": egress_warp})
             # The firewall report holds whatever the revision (a re-report too).
             for c in STATE["port_changes"]:
                 if c["key"] == key and c["state"] == "waiting" and reported is not None and f"{c['port']}/{c['protocol']}" in reported:

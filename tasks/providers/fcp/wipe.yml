@@ -122,6 +122,60 @@
   become: yes
   when: "'nginx.service' in (_nginx_unit.stdout | default(''))"
 
+# The WARP egress proxy goes entirely: its registration is deleted at
+# Cloudflare first (that needs warp-svc running, so a masked one is started
+# for it), then the package, its repository and its state. A registration
+# that cannot be deleted is a free one nobody uses any more: noted, and the
+# wipe goes on.
+- name: Look for the warp-svc unit
+  command: systemctl list-unit-files warp-svc.service --no-legend
+  register: _warp_unit
+  changed_when: false
+  failed_when: false
+  become: yes
+
+- name: Remove the WARP egress proxy
+  when: "'warp-svc.service' in (_warp_unit.stdout | default(''))"
+  become: yes
+  block:
+    - name: Start warp-svc to delete its registration
+      systemd:
+        name: warp-svc
+        masked: no
+        state: started
+      failed_when: false
+
+    - name: Delete the node's WARP registration
+      command: warp-cli --accept-tos registration delete
+      register: _warp_unregistered
+      failed_when: false
+
+    - name: Note a registration left at Cloudflare
+      debug:
+        msg: >-
+          The node's WARP registration could not be deleted
+          ({{ (_warp_unregistered.stderr | default('') or _warp_unregistered.stdout | default('')) | trim | truncate(200) }});
+          it is a free registration nothing uses any more.
+      when: _warp_unregistered.rc | default(1) != 0
+
+    - name: Remove the WARP client
+      apt:
+        name: "{{ freesocks_warp_package }}"
+        state: absent
+        purge: yes
+
+- name: Remove the WARP client's repository and state
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/warp-svc.service.d
+    - /etc/apt/apt.conf.d/52freesocks-warp
+    - /etc/apt/sources.list.d/cloudflare-client.list
+    - /etc/apt/keyrings/cloudflare-warp-archive-keyring.asc
+    - /var/lib/cloudflare-warp
+  become: yes
+
 # Caddy itself (the package, the caddy user, its home with the ACME account
 # and certificates) is left, as caddy_absent.yml leaves it, and so is nginx
 # (the package, its ACME state); a later deploy

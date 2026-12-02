@@ -13,8 +13,11 @@
 #            (Caddy or nginx, remnawave_front_server) + decoy, the other one
 #            out of the way,
 #            [no ingress] take an earlier run's Caddy and nginx out of the way ->
-#            render compose, start the node -> report applied (and which
-#            ports the firewall lets in) -> [optional] wait for machine_ready
+#            render compose, start the node ->
+#            [egress.warp, Freedom nodes] the local WARP egress proxy,
+#            [no egress.warp] take an earlier run's WARP proxy out of the way ->
+#            report applied (and which ports the firewall lets in, and whether
+#            the WARP proxy is ready) -> [optional] wait for machine_ready
 #   update   re-pull the image, recreate, re-report applied
 #   wipe     ask FCP to retire the node; FCP tears down what it made and
 #            answers ready_to_wipe; the machine is cleaned up (the role's
@@ -48,6 +51,12 @@
     that:
       - remnawave_front_server in ['caddy', 'nginx']
     fail_msg: "remnawave_front_server must be caddy or nginx (got '{{ remnawave_front_server }}')"
+
+- name: Validate the WARP egress setting
+  assert:
+    that:
+      - freesocks_warp_egress in ['auto', 'off']
+    fail_msg: "freesocks_warp_egress must be auto or off (got '{{ freesocks_warp_egress }}')"
 
 - name: Resolve the node's name and mode
   include_tasks: setup/identity.yml
@@ -131,6 +140,37 @@
 
     - name: Start the node
       include_tasks: setup/remnawave.yml
+
+    # FCP's bootstrap answer carries `egress.warp` for a Freedom node of a
+    # backend it provisions WARP egress for; FCP owns the routing to it. After
+    # the node starts, so a proxy that will not come up never keeps the node
+    # down; before the report, which says whether the proxy is ready.
+    - name: Settle whether this node runs the WARP egress proxy
+      set_fact:
+        _warp_asked: >-
+          {{ _fcp_bootstrap.egress is mapping
+             and _fcp_bootstrap.egress.warp is defined
+             and _fcp_bootstrap.egress.warp is mapping }}
+
+    - name: Take down an earlier run's WARP proxy (FCP does not ask, or off)
+      include_tasks: setup/warp_absent.yml
+      when: not (_warp_asked | bool) or freesocks_warp_egress == 'off'
+
+    - name: Set up the WARP egress proxy (FCP asked for it)
+      include_tasks: setup/warp.yml
+      when:
+        - _warp_asked | bool
+        - freesocks_warp_egress != 'off'
+
+    - name: Note a WARP proxy FCP asked for and this inventory turned off
+      debug:
+        msg: >-
+          FCP asked for the WARP egress proxy on {{ node_name }}, and
+          freesocks_warp_egress is off: the report says it is not ready, so
+          FCP will not turn the route on for this backend.
+      when:
+        - _warp_asked | bool
+        - freesocks_warp_egress == 'off'
 
     - name: Report the applied revision
       include_tasks: providers/fcp/applied.yml
