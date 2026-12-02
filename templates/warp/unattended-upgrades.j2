@@ -1,0 +1,7 @@
+// Managed by ansible-role-freesocks: the WARP client's releases from
+// Cloudflare's repository install like Debian's security updates. The list
+// adds to the one in 50unattended-upgrades. An upgrade restarts warp-svc:
+// Xray's balancer sends new connections DIRECT until the proxy answers again.
+Unattended-Upgrade::Origins-Pattern {
+        "origin=pkg.cloudflareclient.com,codename=${distro_codename}";
+};

@@ -1,0 +1,25 @@
+---
+# tests/warp_refused.yml - one case of tests/test_warp_egress.yml (j)/(k): a
+# client that does not answer as it should stops the run, before any
+# registration is made. _case: {label, host (merged over _fresh), needle}.
+- name: "{{ _case.label }}"
+  block:
+    - name: Write the host
+      copy:
+        dest: "{{ _state_file }}"
+        content: "{{ _fresh | combine(_case.host) | to_nice_json }}"
+    - name: Run
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: setup/warp_configure.yml
+    - name: Unreached
+      assert:
+        that: [false]
+        fail_msg: "{{ _case.label }}: the run went on."
+  rescue:
+    - name: The run stopped and said why, with no registration made
+      assert:
+        that:
+          - _case.needle in (ansible_failed_result.msg | default(''))
+          - not (lookup('file', _state_file) | from_json).registered
+        success_msg: "{{ _case.label }}: refused."

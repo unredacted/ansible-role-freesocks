@@ -1,0 +1,213 @@
+---
+# tasks/setup/warp_configure.yml - the installed WARP client set up as the
+# node's local egress proxy (included by warp.yml, which sets _warp_port).
+# Every step reads first and changes only what differs, so a second run
+# changes nothing and never drops the open sessions.
+#
+# Publishes _warp_report: {ready, port}, what the applied report sends FCP.
+
+# Patterns as plain strings: a backslash escape inside a Jinja string literal
+# of a `when` is unescaped (\b turns into a backspace).
+- name: Set what warp-cli's answers are read with
+  set_fact:
+    _warp_re_missing: 'missing registration|registration missing|not registered|no registration'
+    _warp_re_masque: '^.*tunnel protocol:\s*MASQUE\s*$'
+    _warp_re_proxy: '^.*Mode:\s*WarpProxy on port {{ _warp_port | int }}\s*$'
+    _warp_re_connected: 'Status update:\s*Connected\b'
+    _warp_re_local: '^\s*\S+\s+\S+\s+\S+\s+(\S+).*$'
+    _warp_re_trace: '^warp=(on|plus)$'
+
+- name: Look at warp-svc
+  command: systemctl is-enabled warp-svc
+  register: _warp_enabled
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Unmask warp-svc
+  command: systemctl unmask warp-svc
+  become: "{{ _fcp_become | default(true) }}"
+  when: _warp_enabled.stdout | trim == 'masked'
+
+- name: Look at whether warp-svc runs
+  command: systemctl is-active warp-svc
+  register: _warp_active
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Enable and start warp-svc
+  command: systemctl enable --now warp-svc
+  become: "{{ _fcp_become | default(true) }}"
+  when: >-
+    (_warp_enabled.stdout | trim) != 'enabled' or
+    (_warp_active.stdout | trim) != 'active'
+
+- name: Wait for warp-svc to answer
+  shell: |
+    for _ in $(seq {{ freesocks_warp_check_tries | int }}); do
+      warp-cli --accept-tos status >/dev/null 2>&1 && exit 0
+      sleep {{ freesocks_warp_check_delay | int }}
+    done
+    exit 1
+  args:
+    executable: /bin/bash
+  register: _warp_daemon
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Fail when warp-svc does not answer
+  fail:
+    msg: >-
+      warp-svc does not answer warp-cli after it was started: look at
+      `journalctl -u warp-svc` on {{ node_name | default(inventory_hostname) }}.
+  when: _warp_daemon.rc != 0
+
+# === The registration: one free one per node, made once ===
+- name: Look for the node's registration
+  command: warp-cli --accept-tos registration show
+  register: _warp_reg
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Settle whether the node is registered
+  set_fact:
+    _warp_registered: "{{ _warp_reg.rc == 0 }}"
+    _warp_reg_missing: >-
+      {{ _warp_reg.rc != 0 and
+         ((_warp_reg.stdout | default('')) ~ ' ' ~ (_warp_reg.stderr | default('')))
+         is search(_warp_re_missing, ignorecase=true) }}
+
+- name: Fail on an answer that is neither a registration nor none
+  fail:
+    msg: >-
+      `warp-cli registration show` failed without saying the node has no
+      registration (rc {{ _warp_reg.rc }}: {{ (_warp_reg.stderr | default('') or _warp_reg.stdout | default('')) | trim | truncate(200) }}).
+  when:
+    - not _warp_registered
+    - not _warp_reg_missing
+
+- name: Register the node with WARP
+  command: warp-cli --accept-tos registration new
+  become: "{{ _fcp_become | default(true) }}"
+  when: _warp_reg_missing
+
+# === MASQUE, proxy mode, the port ===
+- name: Read the client's settings
+  command: warp-cli --accept-tos settings
+  register: _warp_settings
+  changed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Use the MASQUE tunnel
+  command: warp-cli --accept-tos tunnel protocol set MASQUE
+  become: "{{ _fcp_become | default(true) }}"
+  when: _warp_settings.stdout is not search(_warp_re_masque, multiline=true, ignorecase=true)
+
+# The port first, so proxy mode never opens on another one.
+- name: Set the proxy port and local proxy mode
+  command: "{{ item }}"
+  loop:
+    - "warp-cli --accept-tos proxy port {{ _warp_port | int }}"
+    - warp-cli --accept-tos mode proxy
+  become: "{{ _fcp_become | default(true) }}"
+  when: _warp_settings.stdout is not search(_warp_re_proxy, multiline=true, ignorecase=true)
+
+- name: Look at the connection
+  command: warp-cli --accept-tos status
+  register: _warp_status
+  changed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+# `connect` also turns on Always On, so warp-svc reconnects after a reboot.
+- name: Connect
+  command: warp-cli --accept-tos connect
+  become: "{{ _fcp_become | default(true) }}"
+  when: _warp_status.stdout is not search(_warp_re_connected)
+
+- name: Wait for the connection
+  shell: |
+    for _ in $(seq {{ freesocks_warp_check_tries | int }}); do
+      out="$(warp-cli --accept-tos status 2>&1)"
+      if printf '%s\n' "$out" | grep -Eq 'Status update:[[:space:]]*Connected\b'; then
+        echo connected; exit 0
+      fi
+      sleep {{ freesocks_warp_check_delay | int }}
+    done
+    printf '%s\n' "$out" | head -n 3
+    exit 0
+  args:
+    executable: /bin/bash
+  register: _warp_connected
+  changed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+# === The proxy: on loopback only, warp-svc's, through WARP ===
+- name: Check which process owns the proxy port
+  command: "ss -ltnHp 'sport = :{{ _warp_port | int }}'"
+  register: _warp_port_owner
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+# Each listener line: State Recv-Q Send-Q Local Peer Process. A SOCKS proxy on
+# a public address would be an open proxy, and anything else on the port would
+# get the sites FCP routes to it.
+- name: Assert the proxy port is warp-svc's, on 127.0.0.1 only
+  vars:
+    _lines: "{{ _warp_port_owner.stdout_lines | default([]) | map('trim') | select | list }}"
+    _local: "{{ _lines | map('regex_search', _warp_re_local, '\\1') | map('first') | list }}"
+  block:
+    - name: Assert the proxy port is warp-svc's, on 127.0.0.1 only
+      assert:
+        that:
+          - _local | reject('equalto', '127.0.0.1:' ~ (_warp_port | int)) | list | length == 0
+          - _lines | reject('search', '"warp-svc"') | list | length == 0
+        fail_msg: >-
+          Port {{ _warp_port | int }} is not warp-svc's on 127.0.0.1 alone
+          (listeners: {{ _lines | join(' | ') }}). warp-svc was stopped.
+        quiet: true
+  rescue:
+    - name: Stop warp-svc (no proxy beats an open or a foreign one)
+      command: systemctl stop warp-svc
+      become: "{{ _fcp_become | default(true) }}"
+      failed_when: false
+
+    - name: Fail on the proxy port
+      fail:
+        msg: "{{ ansible_failed_result.msg | default('the WARP proxy port check failed') }}"
+
+- name: Check that the proxy goes out through WARP
+  shell: |
+    out=""
+    for _ in $(seq {{ freesocks_warp_check_tries | int }}); do
+      out="$(curl -sS --max-time 10 -x socks5h://127.0.0.1:{{ _warp_port | int }} {{ freesocks_warp_check_url | quote }} 2>/dev/null)"
+      case "$out" in *warp=on*|*warp=plus*) printf '%s\n' "$out" | grep -E '^warp='; exit 0 ;; esac
+      sleep {{ freesocks_warp_check_delay | int }}
+    done
+    printf '%s\n' "$out" | grep -E '^warp=' || echo "no answer"
+    exit 0
+  args:
+    executable: /bin/bash
+  register: _warp_trace
+  changed_when: false
+  when: _warp_port_owner.stdout | trim | length > 0
+
+- name: Note what the applied report says
+  set_fact:
+    _warp_report:
+      ready: "{{ (_warp_trace.stdout | default('')) is search(_warp_re_trace, multiline=true) }}"
+      port: "{{ _warp_port | int }}"
+
+- name: Note a proxy that is not ready
+  debug:
+    msg: >-
+      The WARP proxy on 127.0.0.1:{{ _warp_port | int }} does not go out through
+      WARP ({{ 'connection: ' ~ (_warp_connected.stdout | default('') | trim)
+               if (_warp_port_owner.stdout | trim | length == 0)
+               else 'answer: ' ~ (_warp_trace.stdout | default('') | trim) }}).
+      FCP is told it is not ready and will not route sites to it; run the role
+      again once `warp-cli status` says Connected.
+  when: not (_warp_report.ready | bool)

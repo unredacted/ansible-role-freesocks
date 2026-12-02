@@ -332,3 +332,32 @@ remnawave_front_sysctl_file: /etc/sysctl.d/61-freesocks-front.conf
 remnawave_front_tcp_mem_percent: [12.5, 18.75, 25]
 # Connection-tracking entries per MiB of RAM (about 2M on 32 GiB).
 remnawave_front_conntrack_per_mb: 64
+
+# --- WARP egress (Freedom nodes; tasks/setup/warp.yml) ---------------------------
+# FCP can send chosen sites (by default all of Google, YouTube included) from a
+# Freedom node out through Cloudflare WARP instead of the node's own address,
+# which those sites flag as a datacenter. FCP owns the Xray routing in the
+# panel's profile; the role only provides the proxy: Cloudflare's own client
+# (its signed apt repository), MASQUE, local proxy mode on 127.0.0.1 at the
+# port FCP names (40000), one free registration per node.
+#   auto  follow FCP's bootstrap answer: set up where it carries `egress.warp`
+#         (a Freedom node of a backend FCP provisions it for), taken down
+#         (stopped, disabled, masked; the registration kept) where it stops
+#   off   never set up; one an earlier run set up is taken down. The applied
+#         report then answers ready false, so FCP will not turn the route on.
+freesocks_warp_egress: auto
+freesocks_warp_package: cloudflare-warp
+freesocks_warp_apt_repo: https://pkg.cloudflareclient.com/
+freesocks_warp_signing_key_url: https://pkg.cloudflareclient.com/pubkey.gpg
+# Cloudflare's package signing key ("Cloudflare Package Repository"). Every
+# primary key in the downloaded keyring must be one of these.
+freesocks_warp_signing_key_fingerprints:
+  - C068A2B5771775193CBE1F2F6E2DD2174FA1C3BA
+# Through the proxy this page answers `warp=on`: what the run checks before it
+# reports the proxy ready. Tried this many times, this many seconds apart.
+freesocks_warp_check_url: https://www.cloudflare.com/cdn-cgi/trace
+freesocks_warp_check_tries: 12
+freesocks_warp_check_delay: 5
+# Files warp-svc may hold open: every member connection a Freedom node routes
+# to WARP is one socket of it (systemd's default soft limit is 1024).
+freesocks_warp_limit_nofile: 1048576

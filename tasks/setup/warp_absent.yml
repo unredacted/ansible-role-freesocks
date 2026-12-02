@@ -1,0 +1,95 @@
+---
+# tasks/setup/warp_absent.yml - this node runs no WARP egress proxy: FCP's
+# bootstrap answer carries no `egress.warp` (not a Freedom node, a backend FCP
+# does not provision it for, or an FCP that predates egress routes), or
+# freesocks_warp_egress is off.
+#
+# FCP strips its routing from the profile before it stops asking, so nothing
+# routes here any more. Disconnect, stop, disable and MASK warp-svc (the
+# package's postinst starts it on every upgrade, and unattended-upgrades runs
+# those). The package, its repository and the registration are left, as
+# nginx_absent.yml leaves nginx: warp.yml unmasks it and reuses the
+# registration; a wipe removes all of it.
+
+- name: Look for the warp-svc unit
+  command: systemctl list-unit-files warp-svc.service --no-legend
+  register: _warp_unit
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+# Only a WARP client the role set up (its unit drop-in is there, and stays
+# after a take-down): one installed on the machine for anything else is left
+# alone.
+- name: Look for the role's warp-svc drop-in
+  stat:
+    path: "{{ _warp_dropin_path | default('/etc/systemd/system/warp-svc.service.d/freesocks.conf') }}"
+  register: _warp_ours
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Note a WARP client the role did not set up
+  debug:
+    msg: >-
+      warp-svc is installed but was not set up by this role (no
+      {{ _warp_dropin_path | default('/etc/systemd/system/warp-svc.service.d/freesocks.conf') }}):
+      left as it is.
+  when:
+    - "'warp-svc.service' in (_warp_unit.stdout | default(''))"
+    - not _warp_ours.stat.exists
+
+- name: Take the WARP proxy out of the way
+  when:
+    - "'warp-svc.service' in (_warp_unit.stdout | default(''))"
+    - _warp_ours.stat.exists
+  block:
+    - name: Look at warp-svc
+      command: systemctl is-enabled warp-svc
+      register: _warp_gone_enabled
+      changed_when: false
+      failed_when: false
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Look at whether warp-svc runs
+      command: systemctl is-active warp-svc
+      register: _warp_gone_active
+      changed_when: false
+      failed_when: false
+      become: "{{ _fcp_become | default(true) }}"
+
+    # Turns Always On off too, so a later unmask does not reconnect by itself.
+    - name: Disconnect
+      command: warp-cli --accept-tos disconnect
+      become: "{{ _fcp_become | default(true) }}"
+      failed_when: false
+      when: _warp_gone_active.stdout | trim == 'active'
+
+    - name: Stop warp-svc
+      command: systemctl stop warp-svc
+      become: "{{ _fcp_become | default(true) }}"
+      when: _warp_gone_active.stdout | trim == 'active'
+
+    - name: Disable warp-svc
+      command: systemctl disable warp-svc
+      become: "{{ _fcp_become | default(true) }}"
+      when: _warp_gone_enabled.stdout | trim not in ['masked', 'disabled']
+
+    - name: Mask warp-svc
+      command: systemctl mask warp-svc
+      become: "{{ _fcp_become | default(true) }}"
+      when: _warp_gone_enabled.stdout | trim != 'masked'
+
+    - name: Look for a listener warp-svc still holds
+      shell: "ss -ltnHp | grep '\"warp-svc\"' || true"
+      register: _warp_listeners
+      changed_when: false
+      failed_when: false
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Assert warp-svc holds no listener any more
+      assert:
+        that:
+          - _warp_listeners.stdout | trim | length == 0
+        fail_msg: >-
+          warp-svc still holds a listener after being stopped
+          ({{ _warp_listeners.stdout | trim }}).
+        success_msg: "no WARP proxy on this node."

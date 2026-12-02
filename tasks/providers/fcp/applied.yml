@@ -12,6 +12,12 @@
 # Its shape: `firewall: {ports: [{port, protocol}]}`, one entry per port AND
 # protocol open ({port: 443, protocol: udp} confirms a UDP requirement; FCP
 # reads an entry without a protocol as TCP only, so the role always names it).
+#
+# Where FCP asked for the WARP egress proxy (`egress.warp` in the bootstrap
+# answer), the report answers `egressWarp: {ready, port}`: ready only when the
+# proxy is warp-svc's on 127.0.0.1 and goes out through WARP (setup/warp.yml),
+# false where freesocks_warp_egress is off. FCP turns the route on only once
+# every Freedom node of the backend reported ready at its current revision.
 
 - name: Read the node's view before reporting
   uri:
@@ -54,7 +60,13 @@
          | combine({'caddy': {'certificateReady': _front_cert_ready | default(false) | bool}}
                    if (_fcp_bootstrap.ingress is mapping) else {})
          | combine({'firewall': _fw_report}
-                   if (_fw_report is defined and _fw_report is mapping) else {}) }}
+                   if (_fw_report is defined and _fw_report is mapping) else {})
+         | combine({'egressWarp': {
+                      'ready': (_warp_report.ready | bool) if (_warp_report is defined and freesocks_warp_egress != 'off') else false,
+                      'port': (_warp_report.port if _warp_report is defined
+                               else (_fcp_bootstrap.egress.warp.port | default(40000))) | int}}
+                   if (_fcp_bootstrap.egress is defined and _fcp_bootstrap.egress is mapping
+                       and _fcp_bootstrap.egress.warp is defined and _fcp_bootstrap.egress.warp is mapping) else {}) }}
     status_code: [200]
     return_content: yes
     timeout: 30

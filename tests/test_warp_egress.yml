@@ -1,0 +1,363 @@
+---
+# tests/test_warp_egress.yml
+#
+# Offline test of tasks/setup/warp_configure.yml and warp_absent.yml against a
+# fake WARP host (tests/fake_warp.py behind `warp-cli`, `systemctl`, `ss` and
+# `curl` on PATH, the host in a JSON file):
+#   (a) a fresh install: warp-svc enabled and started, one registration made,
+#       MASQUE, the port set before proxy mode, connected; the proxy is
+#       warp-svc's on 127.0.0.1 and answers warp=on: ready on 40000; every
+#       warp-cli call accepted the terms;
+#   (b) a second run changes nothing (no registration, setting, connect or
+#       start);
+#   (c) a node an earlier run took down (masked, registered, Always On) is
+#       unmasked and started, and its registration reused;
+#   (d) a registered node on WireGuard only switches the tunnel;
+#   (e) a port FCP names other than 40000 is set and reported;
+#   (f) a proxy listening on 0.0.0.0 stops warp-svc and the run;
+#   (g) another process on the port stops the run;
+#   (h) a proxy that is up but not through WARP (warp=off) is reported not
+#       ready, and the run goes on;
+#   (i) a connection that never comes up: no listener, not ready, no curl;
+#   (j) a registration answer that is neither a registration nor "missing"
+#       stops the run, and so does (k) a warp-svc that never answers;
+#   (l) taken down: disconnected, stopped, disabled, masked, no listener;
+#       (l2) again: nothing changes; (l3) no unit: nothing at all;
+#       (l4) a WARP client without the role's drop-in is not the role's:
+#       left running, untouched;
+#   (s) the structure: defaults, the drop-in, main.yml's gate, the wipe.
+#
+# Run: ansible-playbook tests/test_warp_egress.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _dir: "{{ playbook_dir }}/.warp"
+    _state_file: "{{ playbook_dir }}/.warp/host.json"
+    _fcp_become: false
+    node_name: "quiet-falcon-nest"
+    _warp_port: 40000
+    # The role's unit drop-in: what marks a WARP client as the role's own.
+    _warp_dropin_path: "{{ playbook_dir }}/.warp/freesocks.conf"
+    freesocks_warp_check_tries: 2
+    freesocks_warp_check_delay: 0
+    # A fresh install: the package's unit, nothing configured.
+    _fresh:
+      unit: true
+      enabled: disabled
+      active: false
+      answers: true
+      registered: false
+      reg_error: null
+      protocol: WireGuard
+      mode: warp
+      port: 40000
+      connected: false
+      connect_works: true
+      bind: 127.0.0.1
+      owner: warp-svc
+      others: []
+      trace: "on"
+      calls: []
+    # What (a) leaves: registered, MASQUE, proxy mode, connected.
+    _ready:
+      unit: true
+      enabled: enabled
+      active: true
+      answers: true
+      registered: true
+      reg_error: null
+      protocol: MASQUE
+      mode: proxy
+      port: 40000
+      connected: true
+      connect_works: true
+      bind: 127.0.0.1
+      owner: warp-svc
+      others: []
+      trace: "on"
+      calls: []
+    # The calls that change something.
+    _changing: ['new', 'set', 'port', 'proxy', 'connect', 'enable', 'start', 'unmask', 'mask', 'stop', 'disable', 'disconnect', 'delete']
+  environment:
+    PATH: "{{ playbook_dir }}/.warp/bin:{{ lookup('env', 'PATH') }}"
+    FAKE_WARP_STATE: "{{ playbook_dir }}/.warp/host.json"
+  tasks:
+    - block:
+        - name: Prepare the fake host
+          file:
+            path: "{{ _dir }}/bin"
+            state: directory
+
+        - name: Put the fake tools on the PATH
+          file:
+            src: "{{ playbook_dir }}/fake_warp.py"
+            dest: "{{ _dir }}/bin/{{ item }}"
+            state: link
+          loop: [warp-cli, systemctl, ss, curl]
+
+        # (a)
+        - name: (a) a fresh install
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _fresh | to_nice_json }}"
+        - name: (a) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_configure.yml
+        - name: (a) registered once, MASQUE, port before mode, connected, ready on 40000
+          vars:
+            _h: "{{ lookup('file', _state_file) | from_json }}"
+          assert:
+            that:
+              - _h.registered and _h.connected and _h.active
+              - _h.enabled == 'enabled'
+              - _h.protocol == 'MASQUE' and _h.mode == 'proxy' and _h.port == 40000
+              - _h.calls | select('equalto', ['warp-cli', '--accept-tos', 'registration', 'new']) | list | length == 1
+              - "['systemctl', 'enable', '--now', 'warp-svc'] in _h.calls"
+              - _h.calls.index(['warp-cli', '--accept-tos', 'proxy', 'port', '40000']) < _h.calls.index(['warp-cli', '--accept-tos', 'mode', 'proxy'])
+              - _h.calls.index(['warp-cli', '--accept-tos', 'mode', 'proxy']) < _h.calls.index(['warp-cli', '--accept-tos', 'connect'])
+              - _h.calls | selectattr('0', 'equalto', 'warp-cli') | rejectattr('1', 'equalto', '--accept-tos') | list | length == 0
+              - "['curl', '-sS', '--max-time', '10', '-x', 'socks5h://127.0.0.1:40000', 'https://www.cloudflare.com/cdn-cgi/trace'] in _h.calls"
+              - _warp_report.ready | bool
+              - _warp_report.port | int == 40000
+            success_msg: "a fresh node is registered once and serves WARP on 127.0.0.1:40000."
+
+        # (b)
+        - name: (b) forget the calls so far
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ (lookup('file', _state_file) | from_json) | combine({'calls': []}) | to_nice_json }}"
+        - name: (b) the same again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_configure.yml
+        - name: (b) only reads
+          vars:
+            _calls: "{{ (lookup('file', _state_file) | from_json).calls }}"
+          assert:
+            that:
+              - _calls | map('intersect', _changing) | select | list | length == 0
+              - _warp_report.ready | bool
+            success_msg: "idempotent: a second run only reads."
+
+        # (c)
+        - name: (c) a node an earlier run took down
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _ready | combine({'enabled': 'masked', 'active': false}) | to_nice_json }}"
+        - name: (c) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_configure.yml
+        - name: (c) unmasked, started, the registration reused, nothing set again
+          vars:
+            _h: "{{ lookup('file', _state_file) | from_json }}"
+          assert:
+            that:
+              - _h.calls[:3] | map('first') | list == ['systemctl', 'systemctl', 'systemctl']
+              - "['systemctl', 'unmask', 'warp-svc'] in _h.calls"
+              - "['systemctl', 'enable', '--now', 'warp-svc'] in _h.calls"
+              - _h.calls | selectattr('0', 'equalto', 'warp-cli') | map('intersect', _changing) | select | list | length == 0
+              - _warp_report.ready | bool
+            success_msg: "a taken-down node comes back on its own registration."
+
+        # (d)
+        - name: (d) a registered node on WireGuard
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _ready | combine({'protocol': 'WireGuard'}) | to_nice_json }}"
+        - name: (d) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_configure.yml
+        - name: (d) only the tunnel is switched
+          vars:
+            _h: "{{ lookup('file', _state_file) | from_json }}"
+          assert:
+            that:
+              - _h.protocol == 'MASQUE'
+              - _h.calls | map('intersect', _changing) | select | list | length == 1
+              - "['warp-cli', '--accept-tos', 'tunnel', 'protocol', 'set', 'MASQUE'] in _h.calls"
+            success_msg: "the tunnel alone changes."
+
+        # (e)
+        - name: (e) FCP names another port
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _ready | to_nice_json }}"
+        - name: (e) run on 40001
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_configure.yml
+          vars:
+            _warp_port: 40001
+        - name: (e) the proxy moved, and the report says so
+          assert:
+            that:
+              - (lookup('file', _state_file) | from_json).port == 40001
+              - _warp_report.ready | bool
+              - _warp_report.port | int == 40001
+            success_msg: "the port FCP names is the port served and reported."
+
+        # (f) and (g)
+        - name: (f) and (g) a port that is not warp-svc's on loopback alone
+          include_tasks: warp_port_refused.yml
+          loop:
+            - {label: "(f) on 0.0.0.0", host: {bind: 0.0.0.0}, needle: "0.0.0.0:40000"}
+            - {label: "(g) another process", host: {others: [{addr: 127.0.0.1, owner: python3}]}, needle: "python3"}
+          loop_control:
+            loop_var: _case
+            label: "{{ _case.label }}"
+
+        # (h)
+        - name: (h) a proxy that is not through WARP
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _ready | combine({'trace': 'off'}) | to_nice_json }}"
+        - name: (h) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_configure.yml
+        - name: (h) not ready, the run went on
+          assert:
+            that:
+              - not (_warp_report.ready | bool)
+              - _warp_report.port | int == 40000
+              - (lookup('file', _state_file) | from_json).active
+            success_msg: "warp=off is reported not ready."
+
+        # (i)
+        - name: (i) a connection that never comes up
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _fresh | combine({'connect_works': false}) | to_nice_json }}"
+        - name: (i) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_configure.yml
+        - name: (i) not ready, no curl
+          assert:
+            that:
+              - not (_warp_report.ready | bool)
+              - (lookup('file', _state_file) | from_json).calls | selectattr('0', 'equalto', 'curl') | list | length == 0
+              - "'Disconnected' in _warp_connected.stdout"
+            success_msg: "no connection, no listener: not ready."
+
+        # (j) and (k)
+        - name: (j) and (k) a client that does not answer as it should
+          include_tasks: warp_refused.yml
+          loop:
+            - {label: "(j) an unknown registration error", host: {reg_error: "Error: IPC timeout"}, needle: "IPC timeout"}
+            - {label: "(k) warp-svc never answers", host: {answers: false}, needle: "does not answer"}
+          loop_control:
+            loop_var: _case
+            label: "{{ _case.label }}"
+
+        # (l)
+        - name: (l4) a WARP client the role did not set up (no drop-in of its own)
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _ready | to_nice_json }}"
+        - name: (l4) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_absent.yml
+        - name: (l4) left exactly as it was
+          vars:
+            _h: "{{ lookup('file', _state_file) | from_json }}"
+          assert:
+            that:
+              - _h.calls == [['systemctl', 'list-unit-files', 'warp-svc.service', '--no-legend']]
+              - _h.active and _h.connected and _h.enabled == 'enabled'
+            success_msg: "someone else's WARP client is not touched."
+
+        - name: (l) the role's drop-in
+          copy:
+            dest: "{{ _warp_dropin_path }}"
+            content: "# role drop-in\n"
+        - name: (l) a running proxy FCP no longer asks for
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _ready | to_nice_json }}"
+        - name: (l) take it down
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_absent.yml
+        - name: (l) disconnected, stopped, disabled, masked; the registration kept
+          vars:
+            _h: "{{ lookup('file', _state_file) | from_json }}"
+          assert:
+            that:
+              - not _h.connected and not _h.active
+              - _h.enabled == 'masked'
+              - _h.registered
+              - _h.calls.index(['warp-cli', '--accept-tos', 'disconnect']) < _h.calls.index(['systemctl', 'stop', 'warp-svc'])
+              - "['systemctl', 'disable', 'warp-svc'] in _h.calls"
+              - "['systemctl', 'mask', 'warp-svc'] in _h.calls"
+            success_msg: "taken down and masked, the registration kept."
+        - name: (l2) forget the calls so far
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ (lookup('file', _state_file) | from_json) | combine({'calls': []}) | to_nice_json }}"
+        - name: (l2) again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_absent.yml
+        - name: (l2) only reads
+          assert:
+            that:
+              - (lookup('file', _state_file) | from_json).calls | map('intersect', _changing) | select | list | length == 0
+            success_msg: "idempotent."
+        - name: (l3) a node that never had WARP
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _fresh | combine({'unit': false}) | to_nice_json }}"
+        - name: (l3) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_absent.yml
+        - name: (l3) only the unit was looked for
+          assert:
+            that:
+              - (lookup('file', _state_file) | from_json).calls == [['systemctl', 'list-unit-files', 'warp-svc.service', '--no-legend']]
+            success_msg: "nothing to take down."
+
+        # (s)
+        - name: (s) read the role's files
+          set_fact:
+            _defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
+            _main: "{{ lookup('file', playbook_dir ~ '/../tasks/main.yml') }}"
+            _wipe: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/wipe.yml') }}"
+        - name: (s) render the drop-in with the defaults
+          set_fact:
+            _dropin: "{{ lookup('template', playbook_dir ~ '/../templates/warp/warp-svc-override.conf.j2', template_vars=_defaults) }}"
+        - name: (s) read the unattended-upgrades entry
+          set_fact:
+            _uu: "{{ lookup('file', playbook_dir ~ '/../templates/warp/unattended-upgrades.j2') }}"
+        - name: (s) the defaults, the drop-in, the gate and the wipe
+          assert:
+            that:
+              - _defaults.freesocks_warp_egress == 'auto'
+              - _defaults.freesocks_warp_signing_key_fingerprints | length > 0
+              - _defaults.freesocks_warp_signing_key_fingerprints | reject('match', '^[0-9A-F]{40}$') | list | length == 0
+              - _defaults.freesocks_warp_apt_repo is match('^https://')
+              - "'NoNewPrivileges=yes' in _dropin"
+              - "'ProtectSystem=strict' in _dropin"
+              - "'LimitNOFILE=1048576' in _dropin"
+              - "'origin=pkg.cloudflareclient.com' in _uu"
+              - "'include_tasks: setup/warp_absent.yml' in _main"
+              - "'include_tasks: setup/warp.yml' in _main"
+              - "\"freesocks_warp_egress in ['auto', 'off']\" in _main"
+              - "_main.index('include_tasks: setup/remnawave.yml') < _main.index('include_tasks: setup/warp.yml')"
+              - "_main.index('include_tasks: setup/warp.yml') < _main.index('include_tasks: providers/fcp/applied.yml')"
+              - "'registration delete' in _wipe"
+              - "'path: /etc/systemd/system/warp-svc.service.d/freesocks.conf' in _wipe"
+              - "_wipe.index('registration delete') < _wipe.index('name: Remove the WARP client')"
+              - "_wipe.index('name: Remove the WARP client') < _wipe.index('name: Tell FCP the machine is wiped')"
+            success_msg: "defaults, drop-in, gate and wipe order in place."
+      always:
+        - name: Remove the fake host
+          file:
+            path: "{{ _dir }}"
+            state: absent
