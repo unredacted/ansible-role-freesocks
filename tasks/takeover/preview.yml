@@ -1,0 +1,228 @@
+---
+# tasks/takeover/preview.yml - freesocks_takeover_preview: what the first real
+# deploy on this machine would change, and what would stop it. Safe on a live
+# node:
+#
+#   - tasks/main.yml includes this file with `apply: check_mode: true` and
+#     ends the host right after it: nothing else of the role runs;
+#   - every task here (and in the files it includes) READS: slurp, stat, find,
+#     the service, package and network facts, Docker's container listing and
+#     inspection, set_fact, debug, assert, fail. No command, no shell, no
+#     file, template, package, service or container write (tests/
+#     preview_guard.py fails the tests on any other module);
+#   - the one call to FCP is the GET of the node's view (takeover/view.yml,
+#     check_mode: false so it runs, method GET): no PUT, bootstrap, applied.
+#
+# What it cannot know without the bootstrap answer (which FCP serves with the
+# node secret, so a preview never asks for it): the exact front routes, and
+# whether FCP asks this node for WARP egress. It says so where it matters.
+
+- name: Look at the machine (read only)
+  include_tasks: takeover/inspect.yml
+  vars:
+    _takeover_inspect_always: true
+
+- name: Take the name and mode the real run would use
+  set_fact:
+    _takeover_fcp: {checked: false}
+    _takeover_given_name: "{{ node_name | default('') | trim }}"
+    _takeover_given_mode: "{{ node_mode | default('') | trim }}"
+    _preview_name: "{{ (node_name | default('') | trim) or _takeover_persisted.node_name or '' }}"
+    _preview_mode: "{{ (node_mode | default('') | trim) or _takeover_persisted.node_mode or '' }}"
+
+- name: Ask FCP about the node (a GET)
+  include_tasks: takeover/view.yml
+  vars:
+    _takeover_view_name: "{{ _preview_name }}"
+  when: _preview_name | length > 0
+
+- name: Detect the public addresses (what the enrollment would report)
+  include_tasks: setup/public_addresses.yml
+
+- name: Resolve the management address
+  include_tasks: providers/remnawave/resolve_node_address.yml
+  vars:
+    remnawave_node_address: "{{ node_management_address }}"
+    remnawave_node_address_fallback: "{{ _public_v4 }}"
+    remnawave_node_address_interface: "{{ node_address_interface }}"
+    remnawave_node_address_family: "{{ node_address_family }}"
+    remnawave_node_port: 2222
+
+# --- packages, kernel, firewall, front, WARP -----------------------------------------
+
+- name: Read the installed packages
+  package_facts:
+    manager: auto
+  failed_when: false
+  when: _fcp_packages is not defined
+
+- name: Take the installed packages
+  set_fact:
+    _preview_packages: >-
+      {{ (_fcp_packages if (_fcp_packages is defined) else (ansible_facts.packages | default({}))) | list }}
+
+- name: Read the kernel's settings
+  slurp:
+    src: "{{ _takeover_root }}/proc/sys/{{ item }}"
+  loop:
+    - net/core/rmem_max
+    - net/core/wmem_max
+    - net/ipv4/tcp_congestion_control
+    - net/core/default_qdisc
+    - net/ipv4/tcp_tw_reuse
+  register: _preview_sysctl
+  failed_when: false
+
+- name: Look for the role's files (kernel, firewall)
+  stat:
+    path: "{{ _takeover_root }}{{ item }}"
+  loop:
+    - "{{ node_sysctl_file }}"
+    - "{{ remnawave_front_sysctl_file }}"
+    - /etc/ufw/applications.d/freesocks-fcp
+    - /etc/firewalld/services/freesocks-fcp.xml
+    - "{{ fcp_firewall_nftables_file }}"
+  register: _preview_files
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Read ufw's switch
+  slurp:
+    src: "{{ _takeover_root }}/etc/ufw/ufw.conf"
+  register: _preview_ufw_conf
+  failed_when: false
+
+- name: Look for the front certificate (Caddy keeps one per name)
+  find:
+    paths: "{{ _takeover_caddy_certificates }}"
+    patterns: "{{ _takeover_front_hostname }}.crt"
+    recurse: true
+  register: _preview_caddy_cert
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+  when:
+    - _takeover_front_running == 'caddy'
+    - _takeover_front_hostname | length > 0
+
+- name: Look for nginx's ACME state (its certificates)
+  find:
+    paths: "{{ _takeover_nginx_acme_state_dir }}"
+    recurse: true
+  register: _preview_nginx_acme
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+  when: _takeover_front_running == 'nginx'
+
+# --- the compose file ------------------------------------------------------------------
+
+- name: Pick the compose file the node runs from now
+  set_fact:
+    _preview_compose_now: >-
+      {{ (remnawave_node_install_dir ~ '/docker-compose.yml')
+         if (_takeover_nodes | selectattr('role_layout') | list | length > 0)
+            or (_takeover_nodes | length == 0)
+         else ((_takeover_nodes | selectattr('running') | map(attribute='config_files') | flatten | list)
+               + (_takeover_nodes | map(attribute='config_files') | flatten | list) + ['']) | first }}
+
+- name: Read it
+  slurp:
+    src: "{{ _preview_compose_now }}"
+  register: _preview_compose_text
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+  no_log: true # it carries the node secret
+  when: _preview_compose_now | length > 0
+
+# The port FCP has for the node (its view), else the one it listens on now.
+- name: Take the node port the real run would write
+  set_fact:
+    _preview_port: >-
+      {{ ((_takeover_fcp | default({})).view | default({}) or {}).node.port
+         | default(_takeover_node_port, true) | default(2222, true) | int }}
+
+- name: Compare it with the role's (both secrets masked)
+  set_fact:
+    _preview_now_lines: >-
+      {{ ((_preview_compose_text.content | b64decode) if (_preview_compose_text.content is defined) else '')
+         | fcp_compose_lines }}
+    _preview_new_lines: >-
+      {{ lookup('ansible.builtin.template', 'remnanode-docker-compose.yml.j2',
+                template_vars={'remnawave_node_port': _preview_port, 'remnawave_panel_secret_key': 'masked'})
+         | fcp_compose_lines }}
+
+- name: Note the difference
+  set_fact:
+    _preview_compose:
+      path: "{{ _preview_compose_now }}"
+      exists: "{{ _preview_now_lines | length > 0 }}"
+      port: "{{ _preview_port }}"
+      now: "{{ _preview_now_lines }}"
+      new: "{{ _preview_new_lines }}"
+
+- name: Forget the compose file read (it carries the node secret)
+  set_fact:
+    _preview_compose_text: {}
+  no_log: true
+
+# --- the report ---------------------------------------------------------------------------
+
+- name: Work out what would stop the real run
+  set_fact:
+    _takeover_problems: >-
+      {{ {'operation_mode': operation_mode,
+          'takeover': _takeover | bool,
+          'role_machine': _takeover_role_machine | bool,
+          'given_name': _takeover_given_name,
+          'given_mode': _takeover_given_mode,
+          'persisted': _takeover_persisted,
+          'docker': _takeover_docker,
+          'nodes': _takeover_nodes,
+          'front_running': _takeover_front_running,
+          'front_server': remnawave_front_server,
+          'front_role_config': _takeover_front_role_config | bool,
+          'front_hostname': _takeover_front_hostname,
+          'nginx_conf': remnawave_nginx_conf,
+          'fcp': _takeover_fcp | default({'checked': false}),
+          'origin_hostname': (((_takeover_fcp | default({})).view | default({}) or {}).origin.hostname | default('') or ''),
+          'observed': {'management': remnawave_node_address_effective | default(''), 'public_v4': _public_v4 | default('')}}
+         | fcp_takeover_problems }}
+
+- name: Write the report
+  set_fact:
+    _takeover_report: >-
+      {{ {'name': _preview_name, 'mode': _preview_mode,
+          'takeover': _takeover | bool, 'role_machine': _takeover_role_machine | bool,
+          'install_dir': remnawave_node_install_dir,
+          'nodes': _takeover_nodes, 'docker': _takeover_docker,
+          'fcp': _takeover_fcp | default({'checked': false}),
+          'observed': {'management': remnawave_node_address_effective | default(''),
+                       'public_v4': _public_v4 | default(''), 'public_v6': _public_v6 | default('')},
+          'compose': _preview_compose, 'image': remnawave_node_image,
+          'packages': _preview_packages,
+          'sysctl': dict(['rmem_max', 'wmem_max', 'tcp_congestion_control', 'default_qdisc', 'tcp_tw_reuse']
+                         | zip(_preview_sysctl.results | map(attribute='content', default='') | map('b64decode') | map('trim'))),
+          'files': dict(_preview_files.results | map(attribute='item') | zip(_preview_files.results | map(attribute='stat.exists'))),
+          'ufw_enabled': ((_preview_ufw_conf.content | default('') | b64decode) is search('(?m)^ENABLED=yes')),
+          'services': _takeover_services | default({}),
+          'firewall_backend': fcp_firewall_backend,
+          'front': {'running': _takeover_front_running, 'server': remnawave_front_server,
+                    'role_config': _takeover_front_role_config | bool, 'hostname': _takeover_front_hostname,
+                    'certificate': ((_preview_caddy_cert.matched | default(0)) > 0)
+                                   or ((_preview_nginx_acme.matched | default(0)) > 0)},
+          'settings': {'quic_buffers': node_quic_buffers | bool, 'quic_bytes': node_quic_buffer_bytes | int,
+                       'bbr': node_tcp_bbr | bool, 'tw_reuse': node_tcp_tw_reuse | bool,
+                       'front_tuning': remnawave_front_kernel_tuning | bool,
+                       'sysctl_file': node_sysctl_file, 'front_sysctl_file': remnawave_front_sysctl_file,
+                       'nftables_file': fcp_firewall_nftables_file,
+                       'warp': freesocks_warp_egress, 'warp_package': freesocks_warp_package,
+                       'secret_days': remnawave_node_secret_min_days | int},
+          'problems': _takeover_problems}
+         | fcp_takeover_report }}
+
+- name: What the first real run would do
+  debug:
+    msg: "{{ _takeover_report }}"
+
+- name: Stop the preview on what would stop the real run
+  fail:
+    msg: "{{ ['The real run would stop here (nothing was changed by this preview):'] + _takeover_problems }}"
+  when: _takeover_problems | length > 0

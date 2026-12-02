@@ -80,6 +80,9 @@
     msg: >-
       FCP refused the applied report for {{ node_name }}:
       {{ (_fcp_applied.json.error.code if (_fcp_applied.json is defined and _fcp_applied.json.error is defined) else ('HTTP ' ~ (_fcp_applied.status | default('unreachable')))) }}.
+      {{ (_fcp_takeover_hint | default({}))[_fcp_refusal] | default('') }}
+  vars:
+    _fcp_refusal: "{{ (_fcp_applied.json.error.code if (_fcp_applied.json is defined and _fcp_applied.json.error is defined) else '') }}"
   when: _fcp_applied.status | default(0) != 200
 
 - name: Keep the ports the report named

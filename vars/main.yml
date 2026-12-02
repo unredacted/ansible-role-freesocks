@@ -9,3 +9,18 @@ _image_pull_config_dir: "{{ _fcp_run_dir | default('/run') }}/remnanode-docker"
 _image_pull_hosts_file: "{{ _fcp_hosts_file | default('/etc/hosts') }}"
 _image_pull_pin_marker: "# {mark} remnanode image pull: Docker Hub over IPv4 (temporary)"
 _image_pull_rate_limited: "toomanyrequests|too many requests"
+
+# tasks/takeover/: where the role looks at a machine it may take over (a node an
+# earlier setup runs, the front server, the kernel, the firewall). Every path is
+# under _fcp_root, which the offline tests point at a scratch directory; on a
+# machine it is empty.
+_takeover_root: "{{ _fcp_root | default('') }}"
+_takeover_caddyfile: "{{ _takeover_root }}/etc/caddy/Caddyfile"
+_takeover_caddy_certificates: "{{ _takeover_root }}/var/lib/caddy/.local/share/caddy/certificates"
+_takeover_nginx_conf: "{{ _takeover_root }}{{ remnawave_nginx_conf }}"
+_takeover_nginx_acme_state_dir: "{{ _takeover_root }}{{ remnawave_nginx_acme_state_dir }}"
+_takeover_docker_socket: "{{ _takeover_root }}/var/run/docker.sock"
+# A node container is one whose image is Remnawave's node image (any tag, any
+# registry or mirror in front of it) or one named remnanode.
+_takeover_node_image: "(^|/)remnawave/node(:|@|$)"
+_takeover_node_container_name: "remnanode"

@@ -1,0 +1,29 @@
+---
+# tasks/takeover/after_bootstrap.yml - the takeover checks again, against FCP's
+# bootstrap answer (its ingress decides whether the node has a front server,
+# and for which origin name), before the first change on the machine (the
+# firewall). Then which port the node keeps: the one FCP's answer names (the
+# panel node's current one).
+
+- name: Work out what stops the takeover (against the bootstrap answer)
+  set_fact:
+    _takeover_problems: >-
+      {{ _takeover_inputs
+         | combine({'fcp': {'checked': false},
+                    'persisted': _takeover_inputs.persisted | combine({'node_mode': node_mode}),
+                    'front_node': _fcp_bootstrap.ingress is mapping,
+                    'origin_hostname': (origin_hostname | default('')) if (_fcp_bootstrap.ingress is mapping) else ''})
+         | fcp_takeover_problems }}
+
+- name: Stop before the machine changes
+  fail:
+    msg: "{{ ['FCP has enrolled the machine; nothing on it was changed. Run again once this is fixed.'] + _takeover_problems }}"
+  when: _takeover_problems | length > 0
+
+- name: Note the node port FCP keeps
+  debug:
+    msg: >-
+      The node listens on {{ _takeover_node_port if _takeover_node_port else 'no port the role could read' }}
+      now; FCP's answer names {{ _fcp_bootstrap.nodePort }}, the panel node's current port, which
+      the role's compose file takes.
+  when: _takeover_node_port | string != _fcp_bootstrap.nodePort | string

@@ -1,0 +1,72 @@
+---
+# tasks/takeover/guard.yml - before the first write, on the machine or to FCP:
+# what a takeover needs (FCP docs/servers.md "Handing an adopted node to the
+# node role"). Runs after takeover/inspect.yml, before setup/identity.yml.
+#
+# A takeover is the role's first deploy on a machine that already runs a
+# Remnawave node it did not set up (a v1-era deploy, or one made by hand),
+# which FCP adopted. It enrolls under the ADOPTED node's name, never a new
+# one (a second node for the same machine would be enrolled beside it), so:
+#   - the name and the mode are given (-e node_name, -e node_mode) until FCP
+#     has accepted this machine once (.node_mode);
+#   - operation_mode is deploy;
+#   - one node container runs;
+#   - the front server that runs stays (nginx is never swapped to Caddy), from
+#     the role's own configuration, for FCP's origin name (its certificate is
+#     kept);
+#   - FCP knows the node under that name, in that mode, and, where its view
+#     says so, an admin handed it to the node role.
+# Each is checked here, every problem named at once, and the run stops before
+# anything changes. FCP itself refuses the enrollment of another machine
+# (servers.takeover_mismatch) or of a node not handed over
+# (servers.node_adopted).
+
+- name: Note the name and mode this run was given
+  set_fact:
+    _takeover_fcp: {checked: false}
+    _takeover_given_name: "{{ node_name | default('') | trim }}"
+    _takeover_given_mode: "{{ node_mode | default('') | trim }}"
+
+- name: Ask FCP about the node (a GET)
+  include_tasks: takeover/view.yml
+  vars:
+    _takeover_view_name: "{{ _takeover_given_name if (_takeover_given_name | length > 0) else _takeover_persisted.node_name }}"
+  when:
+    - _takeover | bool
+    - (_takeover_given_name | length > 0) or (_takeover_persisted.node_name | length > 0)
+
+- name: Gather what the checks read
+  set_fact:
+    _takeover_inputs:
+      operation_mode: "{{ operation_mode }}"
+      takeover: "{{ _takeover | bool }}"
+      role_machine: "{{ _takeover_role_machine | bool }}"
+      given_name: "{{ _takeover_given_name }}"
+      given_mode: "{{ _takeover_given_mode }}"
+      persisted: "{{ _takeover_persisted }}"
+      docker: "{{ _takeover_docker }}"
+      nodes: "{{ _takeover_nodes }}"
+      front_running: "{{ _takeover_front_running }}"
+      front_server: "{{ remnawave_front_server }}"
+      front_role_config: "{{ _takeover_front_role_config | bool }}"
+      front_hostname: "{{ _takeover_front_hostname }}"
+      nginx_conf: "{{ remnawave_nginx_conf }}"
+      fcp: "{{ _takeover_fcp | default({'checked': false}) }}"
+      origin_hostname: "{{ ((_takeover_fcp | default({})).view | default({}) or {}).origin.hostname | default('') or '' }}"
+
+- name: Work out what stops the takeover
+  set_fact:
+    _takeover_problems: "{{ _takeover_inputs | fcp_takeover_problems }}"
+
+- name: Stop before anything changes
+  fail:
+    msg: "{{ ['Nothing was changed, on the machine or in FCP.'] + _takeover_problems }}"
+  when: _takeover_problems | length > 0
+
+- name: Say what the takeover does
+  debug:
+    msg:
+      - "Taking over {{ _takeover_given_name or _takeover_persisted.node_name }} ({{ _takeover_given_mode or _takeover_persisted.node_mode }}): the role enrolls this machine under the adopted node's name."
+      - "Node containers now: {{ _takeover_nodes | map(attribute='name') | join(', ') or 'none' }}; the role's compose project in {{ remnawave_node_install_dir }} replaces them, the container recreated once."
+      - "Front server: {{ _takeover_front_running }} (kept{{ ', serving ' ~ _takeover_front_hostname if _takeover_front_hostname else '' }})."
+  when: _takeover | bool

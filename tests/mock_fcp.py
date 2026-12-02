@@ -23,10 +23,22 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
                                                                        was sent and is seen
   POST   /__rename {slug, from, to}                                    test hook: an admin
                                                                        renamed the node
+  POST   /__secret {value}                                             test hook: the node
+                                                                       secret bootstrap serves
+  POST   /__takeover {slug, name, state?}                              test hook: an admin
+                                                                       pressed the button
+                                                                       (awaiting_role)
   POST   /__egress {enabled, port?}                                    test hook: the backend
                                                                        provisions WARP egress
                                                                        (Freedom nodes' bootstrap
                                                                        answers carry egress.warp)
+  POST   /__adopt {slug, name, mode, publicV4, managementAddress,          test hook: an ADOPTED
+                port, originHostname?, takeover?}                       node (a machine no role
+                                                                       run set up); takeover:
+                                                                       none (default) or
+                                                                       awaiting_role (an admin
+                                                                       pressed "Hand this node to
+                                                                       the node role")
 
 Scope rules (convex/httpServers.ts `scopeFor`, lib/adminHttp.ts): a by-name GET
 takes admin:servers:read, admin:servers:write, admin:edges:register or
@@ -53,6 +65,20 @@ refused. Reports keep it as `egressWarp` (None when absent).
 
 A renamed node answers under its old name too (an alias), its view's `name` is
 the new one, and a token bounded to this backend alone gains the new name.
+
+An ADOPTED node (`/__adopt`) is one FCP took over from the backend as it ran:
+no role ever ran its machine. Its view carries `takeover: {state,
+managementAddress, publicV4}` once an admin handed it over, null before
+(`/__takeover {hideInView: true}`: an FCP whose role view has no `takeover`). While the
+state is `none`, a role PUT, bootstrap or applied under its name is refused
+(409 `servers.node_adopted`); its GET answers. Once an admin hands it to the
+node role (`awaiting_role`), FCP accepts a PUT under that name only from the
+SAME machine: the same mode, the management address it was adopted with and
+its public IPv4 (409 `servers.takeover_mismatch` otherwise, nothing
+changed). The accepted PUT moves the takeover to `enrolled`; bootstrap
+then serves the panel node's CURRENT port (the one it was adopted with), and
+the first applied report completes it (`done`): from then on it is an
+ordinary enrolled node.
 
 Scenarios: `plain` (default: a fresh node reconciles at once, bootstrap serves
 a secret, applied leads to machine_ready), `blocked` (registration blocked
@@ -187,8 +213,33 @@ def _egress_report(body):
     return e
 
 
+def _takeover_refusal(i, body=None):
+    """(status, code, message) when FCP refuses the role on an adopted node, else None."""
+    t = i.get("takeover")
+    if not t or t["state"] in ("enrolled", "done"):
+        return None
+    if t["state"] != "awaiting_role":
+        return (409, "servers.node_adopted", "This node was adopted: no role runs its machine")
+    if body is None:  # bootstrap or applied before the takeover PUT
+        return (409, "servers.node_adopted", "Enroll this machine (PUT) before asking for its configuration")
+    obs = body.get("observed") or {}
+    a = i["_adopted"]
+    # FCP's takeoverMismatch: the same mode, the same management address, and
+    # the same public IPv4 when the node was adopted with one.
+    same_machine = ((obs.get("management") or {}).get("address") == a["managementAddress"]
+                    and (not a["publicV4"] or (obs.get("publicIps") or {}).get("v4") == a["publicV4"]))
+    if body.get("mode") != i["mode"]["slug"] or not same_machine:
+        return (409, "servers.takeover_mismatch",
+                "This registration is not the machine the node was adopted with (mode or addresses differ)")
+    return None
+
+
 def _view(i, key):
     out = {k: v for k, v in i.items() if not k.startswith("_")}
+    if out.get("takeover") and out["takeover"]["state"] == "none":
+        out["takeover"] = None  # adopted, never handed over: FCP shows none
+    if STATE.get("hide_takeover"):  # an FCP whose role view carries no takeover
+        out.pop("takeover", None)
     if STATE["scenario"] != "old_fcp":
         out["firewall"] = _firewall(i, key)
     return out
@@ -313,6 +364,11 @@ class Handler(BaseHTTPRequestHandler):
         STATE["put_bodies"].append({"name": name, "machineName": body.get("machineName")})
         i, key = _find(slug, name)
         if i:
+            refused = _takeover_refusal(i, body)
+            if refused:
+                return self._error(*refused)
+            if i.get("takeover") and i["takeover"]["state"] == "awaiting_role":
+                i["takeover"]["state"] = "enrolled"
             if i["mode"]["slug"] != body.get("mode"):
                 return self._error(409, "servers.mode_change_needs_admin", "A node keeps its mode")
             if i["retirement"]:
@@ -392,6 +448,39 @@ class Handler(BaseHTTPRequestHandler):
             STATE["egress"] = {"port": int(body.get("port") or 40000)} if body.get("enabled") else None
             self._send(200, {"ok": True, "egress": STATE["egress"]})
             return True
+        if self.path == "/__adopt":
+            body = self._body()
+            slug, name, mode = body.get("slug"), body.get("name"), body.get("mode")
+            i = _intent(slug, name, {"mode": mode, "observed": None})
+            i.update({
+                "stage": "live", "delivery": "live", "machineRevision": 4, "appliedRevision": None,
+                "node": {"uuid": "00000002-0000-4000-8000-000000000000", "port": int(body.get("port") or 2222)},
+                # What the view says of the takeover: its state and what the
+                # role's run must report (FCP's takeoverView).
+                "takeover": {"state": body.get("takeover") or "none",
+                             "managementAddress": body.get("managementAddress"),
+                             "publicV4": body.get("publicV4")},
+                "_adopted": {"publicV4": body.get("publicV4"), "managementAddress": body.get("managementAddress")},
+            })
+            if _is_ws(mode):
+                i["origin"] = {"hostname": body.get("originHostname"), "dns": "resolves"}
+            STATE["nodes"][_key(slug, name)] = i
+            self._send(200, _view(i, _key(slug, name)))
+            return True
+        if self.path == "/__secret":
+            STATE["secret"] = self._body().get("value")
+            self._send(200, {"ok": True})
+            return True
+        if self.path == "/__takeover":
+            body = self._body()
+            i, _ = _find(body.get("slug"), body.get("name"))
+            if not i or not i.get("takeover"):
+                self._error(404, "not_found", "no such adopted node")
+                return True
+            i["takeover"]["state"] = body.get("state") or "awaiting_role"
+            STATE["hide_takeover"] = bool(body.get("hideInView"))
+            self._send(200, i["takeover"])
+            return True
         if self.path == "/__rename":
             body = self._body()
             slug, old, new = body.get("slug"), body.get("from"), body.get("to")
@@ -432,6 +521,10 @@ class Handler(BaseHTTPRequestHandler):
         i, key = _find(slug, name)
         if not i:
             return self._error(404, "not_found", "Not found")
+        if verb in ("bootstrap", "applied"):
+            refused = _takeover_refusal(i)
+            if refused:
+                return self._error(*refused)
         if verb == "bootstrap":
             if STATE["scenario"] == "unreachable_bootstrap":
                 return self._error(502, "backend.panel_read_failed", "The panel could not be read")
@@ -452,8 +545,8 @@ class Handler(BaseHTTPRequestHandler):
             )
             answer = {
                 "machineRevision": i["machineRevision"],
-                "secretKey": SECRET,
-                "node": {"port": 2222, "name": i["name"], "mode": i["mode"]},
+                "secretKey": STATE.get("secret") or SECRET,
+                "node": {"port": i["node"]["port"], "name": i["name"], "mode": i["mode"]},
                 "ingress": ingress,
                 "origin": i["origin"],
             }
@@ -485,6 +578,8 @@ class Handler(BaseHTTPRequestHandler):
                     c["state"] = "confirmed"
                     STATE["confirmations"].append({"id": c["id"], "name": i["name"], "port": c["port"], "protocol": c["protocol"]})
             i["appliedRevision"] = rev
+            if i.get("takeover") and i["takeover"]["state"] == "enrolled":
+                i["takeover"]["state"] = "done"  # the first applied report completes the takeover
             if i["stage"] in ("registered", "bootstrap_available"):
                 i["stage"] = "machine_applied"
             if i["stage"] == "machine_applied" and STATE["scenario"] != "not_ready":

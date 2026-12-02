@@ -1,0 +1,57 @@
+---
+# tests/takeover_run.yml - one deploy of a takeover, as tasks/main.yml runs it,
+# up to the node container (the steps that need a real machine, packages,
+# Docker's CLI and the front server, are left out): look, check, name and mode,
+# enroll and bootstrap, check against the answer, the compose file, make way
+# for the role's container. Each step is the role's own file. The caller sets
+# node_name / node_mode (set_fact) and reads what it published, or what failed
+# (_run_failed, _run_msg).
+
+- name: Run a takeover deploy
+  block:
+    - name: Look for a node the role did not set up
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: takeover/inspect.yml
+
+    - name: Check what a takeover needs
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: takeover/guard.yml
+
+    - name: Resolve the name and mode
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: setup/identity.yml
+
+    - name: Enroll and bootstrap
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: providers/fcp/register_node.yml
+
+    - name: Check the takeover against the bootstrap answer
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: takeover/after_bootstrap.yml
+      when: _takeover | bool
+
+    - name: Render the compose file
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: setup/remnanode_compose.yml
+
+    - name: Make way for the role's container
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: setup/takeover_migrate.yml
+      when: _takeover | bool
+
+    - name: The run went through
+      set_fact:
+        _run_failed: false
+        _run_msg: ""
+  rescue:
+    - name: Keep what stopped it
+      set_fact:
+        _run_failed: true
+        _run_msg: "{{ ansible_failed_result.msg | default('') }}"

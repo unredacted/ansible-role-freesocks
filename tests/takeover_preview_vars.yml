@@ -1,0 +1,47 @@
+---
+# tests/takeover_preview_vars.yml - the inputs of tests/test_takeover_preview.yml
+# (every play of it): an adopted front node, made by hand, nginx in front.
+_fcp_port: 8833
+_docker_port: 8834
+_mock: "http://127.0.0.1:8833"
+_docker: "http://127.0.0.1:8834"
+_dir: "{{ playbook_dir }}/.takeover-preview"
+_root: "{{ playbook_dir }}/.takeover-preview/root"
+_old: "{{ playbook_dir }}/.takeover-preview/root/srv/node"
+ansible_python_interpreter: "{{ ansible_playbook_python }}"
+operation_mode: deploy
+freesocks_takeover_preview: true
+fcp_api_url: "http://127.0.0.1:8833"
+fcp_api_token: "fsv1_test_token_for_the_mock"
+fcp_remnawave_panel_slug: "panel-p"
+fcp_firewall_backend: auto
+node_name: amber-tide-reef
+node_mode: freedom-ws
+node_public_address: "203.0.113.20"
+node_management_address: "100.64.0.9"
+remnawave_front_server: nginx
+remnawave_caddy_email: noc@example.org
+remnawave_node_image: "remnawave/node:3.4.2"
+remnawave_node_install_dir: "{{ playbook_dir }}/.takeover-preview/root/opt/remnanode"
+remnawave_log_dir: "/var/log/remnanode"
+_fcp_root: "{{ playbook_dir }}/.takeover-preview/root"
+_fcp_become: false
+_fcp_services:
+  nginx.service: {state: running}
+  docker.service: {state: running}
+_fcp_packages:
+  wget: []
+  gpg: []
+  apt-transport-https: []
+  docker-ce: []
+  docker-compose-plugin: []
+  nginx: []
+  nginx-module-acme: []
+_adopted:
+  slug: panel-p
+  name: amber-tide-reef
+  mode: freedom-ws
+  publicV4: "203.0.113.20"
+  managementAddress: "100.64.0.9"
+  port: 2223
+  originHostname: amber.origin.example

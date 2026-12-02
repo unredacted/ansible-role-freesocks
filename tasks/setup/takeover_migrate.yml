@@ -1,0 +1,68 @@
+---
+# tasks/setup/takeover_migrate.yml - a takeover's node container: the node an
+# earlier setup runs makes way for the role's (setup/remnawave.yml runs this
+# after the image pull, right before `docker compose up`).
+#
+#   - a node container of the role's compose project (its working directory is
+#     remnawave_node_install_dir: a v1-era deploy) is left to compose, which
+#     recreates it once when the role's file differs from the one it runs
+#     (and leaves it running when it is the same);
+#   - any other node container (another directory, `docker run`, a stopped
+#     leftover) is stopped and removed: the role's container takes the node
+#     port and the name remnanode, and two nodes never bind the same port;
+#   - its compose file, when it had one outside the install directory, is set
+#     aside (<file>.pre-takeover, 0600: it holds the node secret), so a later
+#     `docker compose up` there cannot start a second node. To go back by
+#     hand: docker compose -f <file>.pre-takeover -p <project> up -d (after
+#     stopping the role's).
+
+- name: Pick the containers that make way
+  set_fact:
+    _takeover_removed: "{{ _takeover_nodes | rejectattr('role_layout') | list }}"
+    _takeover_old_compose: >-
+      {{ _takeover_nodes | rejectattr('role_layout') | map(attribute='config_files') | flatten
+         | reject('match', '^' ~ (remnawave_node_install_dir | regex_escape) ~ '/') | unique | list }}
+
+- name: Stop and remove the node container the role did not make
+  community.docker.docker_container:
+    name: "{{ item.id }}"
+    state: absent
+  loop: "{{ _takeover_removed }}"
+  loop_control:
+    label: "{{ item.name }} ({{ item.image }})"
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Look for its compose file
+  stat:
+    path: "{{ item }}"
+  loop: "{{ _takeover_old_compose }}"
+  register: _takeover_old_compose_stat
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Set its compose file aside
+  copy:
+    src: "{{ item.item }}"
+    dest: "{{ item.item }}.pre-takeover"
+    remote_src: true
+    mode: '0600'
+  loop: "{{ _takeover_old_compose_stat.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  become: "{{ _fcp_become | default(true) }}"
+  no_log: true # it carries the node secret
+
+- name: Remove it from where compose would find it
+  file:
+    path: "{{ item.item }}"
+    state: absent
+  loop: "{{ _takeover_old_compose_stat.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Say what made way
+  debug:
+    msg: >-
+      Removed: {{ _takeover_removed | map(attribute='name') | join(', ') or 'nothing' }};
+      compose files set aside: {{ _takeover_old_compose | join(', ') or 'none' }}.
+      The role's container comes up from {{ remnawave_node_install_dir }}/docker-compose.yml.

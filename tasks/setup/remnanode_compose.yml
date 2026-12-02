@@ -32,6 +32,18 @@
          | fcp_node_secret_on_host }}
   no_log: true
 
+# A node the role takes over may run from a compose file elsewhere (or none):
+# its secret is the one its running container has (takeover/inspect.yml), kept
+# on the same terms.
+- name: Take the secret of the node being taken over
+  set_fact:
+    _remnanode_secret_on_host: "{{ _takeover_secret_on_host }}"
+  when:
+    - _remnanode_secret_on_host | length == 0
+    - _takeover | default(false) | bool
+    - _takeover_secret_on_host | default('') | length > 0
+  no_log: true
+
 - name: Decide whether the node keeps its secret (the reason)
   set_fact:
     _remnanode_secret_choice: >-

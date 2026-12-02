@@ -1,0 +1,39 @@
+---
+# tasks/takeover/view.yml - what FCP says of the node this run would take over:
+# its own view (GET …/nodes/by-name/{name}), the ONE call a takeover preview
+# makes to FCP. A read: it never enrolls, bootstraps or reports, and it runs
+# even under the preview's check mode (check_mode: false, method GET).
+#
+# Publishes _takeover_fcp: {checked, status, code, message, view}.
+
+- name: Set the FCP node URL
+  set_fact:
+    _fcp_node_url: "{{ fcp_api_url }}/api/v1/admin/servers/{{ fcp_remnawave_panel_slug }}/nodes/by-name/{{ _takeover_view_name | urlencode }}"
+    _fcp_headers:
+      Authorization: "Bearer {{ fcp_api_token }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+  no_log: true
+
+- name: Read the node's view in FCP (a GET)
+  uri:
+    url: "{{ _fcp_node_url }}"
+    method: GET
+    headers: "{{ _fcp_headers }}"
+    status_code: [200]
+    return_content: yes
+    timeout: 30
+  register: _takeover_view_answer
+  delegate_to: localhost
+  check_mode: false
+  failed_when: false
+  no_log: true
+
+- name: Keep what FCP said
+  set_fact:
+    _takeover_fcp:
+      checked: true
+      status: "{{ _takeover_view_answer.status | default(-1) | int }}"
+      code: "{{ ((_takeover_view_answer.json | default({})).error | default({})).code | default('') }}"
+      message: "{{ ((_takeover_view_answer.json | default({})).error | default({})).message | default(_takeover_view_answer.msg | default('')) }}"
+      view: "{{ _takeover_view_answer.json if (_takeover_view_answer.status | default(0) == 200) else none }}"
