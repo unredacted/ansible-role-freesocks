@@ -11,10 +11,19 @@
 # Needs: _node_api_port (FCP's node port) when the guard is on. `wipe` runs it
 # with remnawave_node_api_guard: off.
 
+# An unquoted on/off in YAML arrives as a boolean: read true as on and false
+# as off, so both spellings mean the documented mode.
+- name: Read remnawave_node_api_guard
+  set_fact:
+    _node_api_guard_mode: >-
+      {{ 'on' if remnawave_node_api_guard is sameas true
+         else ('off' if remnawave_node_api_guard is sameas false
+               else remnawave_node_api_guard | string | lower) }}
+
 - name: Validate remnawave_node_api_guard
   assert:
     that:
-      - remnawave_node_api_guard | string in ['auto', 'on', 'off']
+      - _node_api_guard_mode in ['auto', 'on', 'off']
     fail_msg: >-
       remnawave_node_api_guard must be auto, on or off (got
       '{{ remnawave_node_api_guard }}')
@@ -23,8 +32,8 @@
 - name: Settle whether the node API is kept to the management interface
   set_fact:
     _node_api_guard_on: >-
-      {{ remnawave_node_api_guard | string == 'on'
-         or (remnawave_node_api_guard | string == 'auto'
+      {{ _node_api_guard_mode == 'on'
+         or (_node_api_guard_mode == 'auto'
              and node_address_interface | default('') | length > 0) }}
 
 - name: Keep the node API port to the management interface
@@ -84,15 +93,35 @@
       become: "{{ _fcp_become | default(true) }}"
       register: _node_api_guard_unit
 
-    # Restarted on a change so the live table matches the file at once; a
-    # restart of a oneshot unit runs `nft -f` again (the file replaces the
-    # table in one transaction, so the port is never left open).
+    # The unit is a oneshot that stays "active" after it ran, so `started`
+    # never loads the file again: a table that went away since (a
+    # `nft flush ruleset`) would stay gone. Look at the live table first and
+    # restart (which runs `nft -f` again) when it is missing or out of date,
+    # or when the file or unit changed. The file replaces the table in one
+    # transaction, so a restart never leaves the port open.
+    - name: Read the live guard before loading it
+      command: nft list table inet freesocks_node_api
+      register: _node_api_guard_before
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Settle whether the live guard needs loading
+      set_fact:
+        _node_api_guard_reload: >-
+          {{ _node_api_guard_file is changed
+             or _node_api_guard_unit is changed
+             or _node_api_guard_before.rc != 0
+             or ("tcp dport " ~ _node_api_port) not in _node_api_guard_before.stdout
+             or ('"' ~ node_address_interface ~ '"') not in _node_api_guard_before.stdout }}
+
     - name: Load the guard now and at every boot
       systemd:
         name: "{{ remnawave_node_api_guard_unit }}"
         daemon_reload: "{{ _node_api_guard_unit is changed }}"
         enabled: true
-        state: "{{ 'restarted' if (_node_api_guard_file is changed or _node_api_guard_unit is changed) else 'started' }}"
+        state: "{{ 'restarted' if (_node_api_guard_reload | bool) else 'started' }}"
       become: "{{ _fcp_become | default(true) }}"
 
     - name: Read the live guard
@@ -171,7 +200,7 @@
         msg: >-
           The node API answers on every address of this machine:
           {{ 'remnawave_node_api_guard is off'
-             if remnawave_node_api_guard | string == 'off'
+             if _node_api_guard_mode == 'off'
              else 'no node_address_interface is set, so the panel is taken to dial the public address' }}.
           It still asks for the panel's client certificate.
       when: operation_mode != 'wipe'

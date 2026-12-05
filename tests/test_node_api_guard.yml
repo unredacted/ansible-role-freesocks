@@ -11,7 +11,10 @@
 #       interface and a port out of range stop the run before anything is
 #       written, and `auto` with an interface is taken as on;
 #   (e) `auto` without an interface takes an earlier run's ruleset away and
-#       leaves nothing behind.
+#       leaves nothing behind;
+#   (f) unquoted on/off (YAML booleans true/false) mean on and off: true
+#       without an interface stops the run, false with an interface takes the
+#       guard away.
 # Runs `nft -c` on the rendered ruleset when nft and passwordless sudo are
 # there (CI).
 #
@@ -138,6 +141,7 @@
             - {label: "on with loopback", guard: 'on', iface: 'lo', port: 2222}
             - {label: "auto with an interface, port 0", guard: 'auto', iface: 'tailscale0', port: 0}
             - {label: "on, port 70000", guard: 'on', iface: 'tailscale0', port: 70000}
+            - {label: "unquoted on (true) without an interface", guard: true, iface: '', port: 2222}
           loop_control:
             loop_var: _bad
 
@@ -172,6 +176,33 @@
               - not (_node_api_guard_on | bool)
               - not _e_file.stat.exists
             success_msg: "(e) Without an interface the guard is off and an earlier run's ruleset is removed."
+
+        # (f)
+        - name: Leave an earlier run's ruleset behind again
+          copy:
+            dest: "{{ remnawave_node_api_guard_file }}"
+            content: "# an earlier run's ruleset\n"
+
+        - name: (f) run with unquoted off (false) and an interface
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/node_api_guard.yml
+          vars:
+            remnawave_node_api_guard: false
+            node_address_interface: tailscale0
+
+        - name: Look for what is left after (f)
+          stat:
+            path: "{{ remnawave_node_api_guard_file }}"
+          register: _f_file
+
+        - name: Assert (f)
+          assert:
+            that:
+              - _node_api_guard_mode == 'off'
+              - not (_node_api_guard_on | bool)
+              - not _f_file.stat.exists
+            success_msg: "(f) Unquoted off (false) is off, unquoted on (true) is on."
       always:
         - name: Clean up
           file:
