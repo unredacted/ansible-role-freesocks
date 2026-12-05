@@ -299,6 +299,16 @@ remnawave_nginx_signing_key_fingerprints:
   - 8540A6F18833A80E9C1653A42FD21310B49F6B46
   - 9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3
 remnawave_nginx_acme_directory: https://acme-v02.api.letsencrypt.org/directory
+# The certificate's key (the ACME module's `key=`: ecdsa:256/384/521, rsa:2048/3072/4096).
+# P-384: the NSA's December 2026 advisory asks for P-384 or stronger, and Let's
+# Encrypt issues nothing above it. A change takes a new certificate on the next reload.
+remnawave_nginx_acme_key: "ecdsa:384"
+# TLS key-exchange groups, most preferred first (nginx `ssl_ecdh_curve`). Hybrid
+# ML-KEM first (OpenSSL 3.5+, Debian 13: on an older OpenSSL the `nginx -t` check
+# stops the run before anything changes), then X25519 and P-384/P-521 for clients
+# without ML-KEM. No P-256 (the same advisory: drop weaker curves). Empty: OpenSSL's
+# defaults, which include P-256.
+remnawave_nginx_ecdh_curve: "X25519MLKEM768:X25519:secp384r1:secp521r1"
 # The ACME module's account key, certificates and keys (0700, the nginx user).
 remnawave_nginx_acme_state_dir: /var/lib/nginx-acme/freesocks
 # Empty: the nameservers in the host's /etc/resolv.conf.
