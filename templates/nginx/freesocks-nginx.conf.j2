@@ -88,6 +88,13 @@ http {
     }
 
     ssl_protocols TLSv1.2 TLSv1.3;
+{% set _groups = remnawave_nginx_ecdh_curve.split(':') | select | list %}
+{% if nginx_openssl_version is version('3.5', '<') %}
+{%   set _groups = _groups | reject('search', '(?i)mlkem') | list %}
+{% endif %}
+{% if _groups | length > 0 %}
+    ssl_ecdh_curve {{ _groups | join(':') }};
+{% endif %}
     ssl_session_cache shared:SSL:32m;
     ssl_session_timeout 1d;
     ssl_session_tickets off;
@@ -114,9 +121,9 @@ http {
 {% endif %}
         server_name {{ origin_hostname }};
 
-        # ECDSA P-256: the cheapest signature per handshake, and what every
-        # client and edge takes. Named, not left to the module's default.
-        acme_certificate freesocks {{ origin_hostname }} key=ecdsa:256;
+        # ECDSA P-384 by default (remnawave_nginx_acme_key). Named, not left to
+        # the module's default (P-256).
+        acme_certificate freesocks {{ origin_hostname }} key={{ remnawave_nginx_acme_key }};
         ssl_certificate $acme_certificate;
         ssl_certificate_key $acme_certificate_key;
         ssl_certificate_cache max=4;

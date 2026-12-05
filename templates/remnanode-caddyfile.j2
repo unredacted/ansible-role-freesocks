@@ -19,9 +19,13 @@
 {
     email {{ remnawave_caddy_email }}
     fallback_sni {{ origin_hostname }}
+    key_type p384
 }
 
 {{ origin_hostname }}:{{ caddy_listen_port }}, https://:{{ caddy_listen_port }} {
+    tls {
+        curves x25519mlkem768 x25519 secp384r1 secp521r1
+    }
 {% for r in caddy_routes %}
     @r{{ loop.index }} path {{ r.path }}
     handle @r{{ loop.index }} {

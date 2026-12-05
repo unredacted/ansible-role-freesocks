@@ -142,6 +142,20 @@
 - name: Set up the decoy site
   include_tasks: setup/decoy.yml
 
+# X25519MLKEM768 (remnawave_nginx_ecdh_curve) needs OpenSSL 3.5+ (Debian 13).
+# Debian 12's OpenSSL 3.0 rejects the name, so the template leaves ML-KEM
+# groups out there instead of failing `nginx -t`. nginx.org's packages use the
+# system libssl, which is what `openssl version` reports.
+- name: Read the OpenSSL version nginx uses
+  command: openssl version
+  register: _nginx_openssl
+  changed_when: false
+  check_mode: false
+
+- name: Note the OpenSSL version
+  set_fact:
+    nginx_openssl_version: "{{ _nginx_openssl.stdout.split()[1] | regex_replace('[^0-9.].*$', '') }}"
+
 - name: Render the nginx configuration
   template:
     src: nginx/freesocks-nginx.conf.j2
