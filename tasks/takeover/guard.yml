@@ -17,7 +17,9 @@
 #   - FCP knows the node under that name, in that mode, its view says an
 #     admin handed it to the node role (an FCP whose view has no `takeover`
 #     cannot take a node over), and the addresses this run would report are
-#     the ones FCP takes it over from.
+#     the ones FCP takes it over from, and so is the machine name
+#     (node_machine_name, sent on the enrollment; FCP compares it with the one
+#     the admin entered).
 # Each is checked here, every problem named at once, and the run stops before
 # anything changes. FCP itself refuses the enrollment of another machine
 # (servers.takeover_mismatch) or of a node not handed over
@@ -61,6 +63,7 @@
       role_machine: "{{ _takeover_role_machine | bool }}"
       given_name: "{{ _takeover_given_name }}"
       given_mode: "{{ _takeover_given_mode }}"
+      machine_name: "{{ node_machine_name | default('') | trim }}"
       persisted: "{{ _takeover_persisted }}"
       docker: "{{ _takeover_docker }}"
       nodes: "{{ _takeover_nodes }}"

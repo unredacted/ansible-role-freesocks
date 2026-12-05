@@ -94,7 +94,8 @@ An **adopted** node is one FCP took over from the backend as it ran: a machine s
 2. **Preview** the run. It changes nothing on the machine, restarts nothing and makes no write to FCP:
    ```sh
    ansible-playbook playbook.yml -e target=node4 -e operation_mode=deploy \
-     -e node_name=amber-tide-reef -e node_mode=freedom-ws -e freesocks_takeover_preview=true
+     -e node_name=amber-tide-reef -e node_mode=freedom-ws -e node_machine_name=node4.example.org \
+     -e node_management_address=100.64.0.9 -e freesocks_takeover_preview=true
    ```
    The preview lists what the real run would do:
    - which node container is stopped and removed, and which compose file is set aside;
@@ -105,17 +106,18 @@ An **adopted** node is one FCP took over from the backend as it ran: a machine s
    - the kernel settings and the packages it would install (Docker's, unless the docker CLI and its Compose v2 plugin are there);
    - whether WARP egress applies.
 
-   It ends with whatever would stop the real run, or with "Nothing stops the real run". Use the same `node_name` (the adopted node's name in FCP, never a new one) and `node_mode` (its mode) in both runs. Also set `node_management_address` or `node_address_interface`, and `node_public_address`, wherever the defaults would not report the addresses FCP expects.
+   It ends with whatever would stop the real run, or with "Nothing stops the real run". Use the same values in both runs, as the node page's command gives them: `node_name` (the adopted node's name in FCP, never a new one), `node_mode` (its mode), `node_machine_name` (the machine name entered when handing it over, compared case-insensitively), and `node_management_address` (character for character) with `node_public_address` when FCP names one.
 3. **Run it** with the same command, without `freesocks_takeover_preview`. Before anything changes, the run checks:
    - the name and mode are given;
    - one node container runs;
    - the front server that runs is the one `remnawave_front_server` names;
    - FCP knows the node and its view says it was handed over (an FCP whose view of the node carries no `takeover` predates this and cannot take a node over);
-   - the management address and public IPv4 this run would report are the ones FCP takes the node over from (character for character);
+   - the management address and public IPv4 this run would report are the ones FCP takes the node over from (character for character), and a machine name is sent (FCP compares it with the one entered in FCP);
    - the origin name that front server serves is FCP's.
 
    It then enrolls the machine (FCP's first applied report completes the takeover) and keeps the node's settings:
    - **Port.** The node port FCP's bootstrap answer names (the panel node's current one).
+   - **Firewall confirmations.** FCP moves the node's waiting port-change confirmations to the role at enrollment; the first applied report's ports confirm them, as for any node the role runs.
    - **Secret.** The node's own secret, while it is for the same panel and still valid.
    - **Front server.** nginx where nginx runs (never swapped to Caddy), or Caddy where Caddy runs (pass `-e remnawave_front_server=caddy` for that run), with its certificate, as long as the origin name is the same. nginx must run from the role's configuration (`/etc/nginx/freesocks/nginx.conf`, as the role's nginx tasks, `tasks/setup/nginx.yml`, write it). An nginx set up some other way stops the run: it would need a new configuration and a new certificate.
    - **Container.** After the new image is pulled, a node container that is not the role's compose project (another directory, another project name, `docker run`) is stopped and removed, and its compose file is set aside as `<file>.pre-takeover`, so two nodes never bind the same port. The role's container then comes up from `/opt/remnanode/docker-compose.yml`. A v1-era container already in `/opt/remnanode` is recreated by compose when its file changes. Either way the container is recreated once, and open sessions drop once.

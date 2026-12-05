@@ -35,8 +35,9 @@
         -e freesocks_takeover_preview=true).
       servers.takeover_mismatch: >-
         FCP takes {{ node_name }} over only from the machine and in the mode it was
-        adopted with: check -e node_mode and the addresses this run reports
-        (node_management_address or node_address_interface, node_public_address).
+        adopted with: check -e node_mode, the addresses this run reports
+        (node_management_address or node_address_interface, node_public_address)
+        and node_machine_name (the machine name entered in FCP).
         FCP changed nothing, and the node container was not touched. If the node was not yet handed over,
         press "Hand this node to the node role" in FCP first.
     _fcp_node_url: "{{ fcp_api_url }}/api/v1/admin/servers/{{ fcp_remnawave_panel_slug }}/nodes/by-name/{{ node_name | urlencode }}"

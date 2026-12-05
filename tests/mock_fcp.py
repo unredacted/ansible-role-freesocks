@@ -33,7 +33,7 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
                                                                        (Freedom nodes' bootstrap
                                                                        answers carry egress.warp)
   POST   /__adopt {slug, name, mode, publicV4, managementAddress,          test hook: an ADOPTED
-                port, originHostname?, takeover?}                       node (a machine no role
+                port, machineName, originHostname?, takeover?}                       node (a machine no role
                                                                        run set up); takeover:
                                                                        none (default) or
                                                                        awaiting_role (an admin
@@ -73,9 +73,9 @@ managementAddress, publicV4}` once an admin handed it over, null before
 state is `none`, a role PUT, bootstrap or applied under its name is refused
 (409 `servers.node_adopted`); its GET answers. Once an admin hands it to the
 node role (`awaiting_role`), FCP accepts a PUT under that name only from the
-SAME machine: the same mode, the management address it was adopted with and
-its public IPv4 (409 `servers.takeover_mismatch` otherwise, nothing
-changed). The accepted PUT moves the takeover to `enrolled`; bootstrap
+SAME machine: the same mode, the management address it was adopted with, its
+public IPv4 and the machine name the admin entered, case-insensitively (409
+`servers.takeover_mismatch` otherwise, nothing changed). The accepted PUT moves the takeover to `enrolled`; bootstrap
 then serves the panel node's CURRENT port (the one it was adopted with), and
 the first applied report completes it (`done`): from then on it is an
 ordinary enrolled node.
@@ -228,7 +228,9 @@ def _takeover_refusal(i, body=None):
     # the same public IPv4 when the node was adopted with one.
     same_machine = ((obs.get("management") or {}).get("address") == a["managementAddress"]
                     and (not a["publicV4"] or (obs.get("publicIps") or {}).get("v4") == a["publicV4"]))
-    if body.get("mode") != i["mode"]["slug"] or not same_machine:
+    # And the machine name the admin entered, case-insensitively (FCP #519).
+    named = str(body.get("machineName") or "").lower() == str(a.get("machineName") or "").lower()
+    if body.get("mode") != i["mode"]["slug"] or not same_machine or not named:
         return (409, "servers.takeover_mismatch",
                 "This registration is not the machine the node was adopted with (mode or addresses differ)")
     return None
@@ -460,7 +462,8 @@ class Handler(BaseHTTPRequestHandler):
                 "takeover": {"state": body.get("takeover") or "none",
                              "managementAddress": body.get("managementAddress"),
                              "publicV4": body.get("publicV4")},
-                "_adopted": {"publicV4": body.get("publicV4"), "managementAddress": body.get("managementAddress")},
+                "_adopted": {"publicV4": body.get("publicV4"), "managementAddress": body.get("managementAddress"),
+                             "machineName": body.get("machineName")},
             })
             if _is_ws(mode):
                 i["origin"] = {"hostname": body.get("originHostname"), "dns": "resolves"}
