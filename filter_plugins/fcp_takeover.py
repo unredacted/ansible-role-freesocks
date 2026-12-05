@@ -478,8 +478,12 @@ def fcp_takeover_report(r):
     if st.get("bbr"):
         if not files.get(st.get("modules_file")):
             add("Kernel: tcp_bbr is loaded at boot from %s (WRITTEN)." % st.get("modules_file"))
+        # Every default route's interface, recorded or not: the run reads each
+        # one's qdisc now (setup/sysctl.yml), and one an earlier run gave fq
+        # may run fq_codel again after a network change.
         given = set(r.get("qdisc_record_devs") or [])
-        devs = [d for d in (r.get("default_route_devs") or []) if d not in given]
+        devs = ["%s%s" % (d, " (given fq by an earlier run)" if d in given else "")
+                for d in (r.get("default_route_devs") or [])]
         if devs:
             add("Kernel: %s (the default routes) get the fq qdisc if they run pfifo_fast, fq_codel or pfifo "
                 "(a preview cannot read a qdisc): its queued packets drop once, connections stay up." % (

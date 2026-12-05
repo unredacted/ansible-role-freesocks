@@ -13,7 +13,8 @@
 #   (c) the kernel runs BBR, fq and tcp_tw_reuse but the drop-in only holds
 #       tcp_tw_reuse, no boot module file, no BBR record: the report names the
 #       drop-in rewrite, the module file and the default routes' interfaces;
-#   (d) everything in place: none of those lines;
+#   (d) everything in place: no drop-in or module file line; the interface
+#       is still named (it may have gone back to fq_codel since the record);
 #   (e) the default routes' interfaces from /proc/net/route and ipv6_route.
 #
 # Run: ansible-playbook tests/test_takeover_report.yml
@@ -162,7 +163,7 @@
         that:
           - _rd is search("Kernel drop-in /etc/sysctl.d/60-freesocks-node.conf. the role's already")
           - _rd is not search('tcp_bbr is loaded at boot')
-          - _rd is not search('get the fq qdisc')
+          - _rd is search('Kernel. eth0 .given fq by an earlier run. .the default routes. get the fq qdisc if they run')
         fail_msg: "{{ _rd }}"
         success_msg: "a kernel already as the role leaves it is not reported as a change."
 
