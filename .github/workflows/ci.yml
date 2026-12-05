@@ -51,7 +51,9 @@ jobs:
   # the image pull against the mock Docker API.
   unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The suite alone ran 13.9 min on 2026-12-05 (firewall ~4.5 min, the two
+    # takeover files ~2.3 min): 15 cut it off at "All tests passed".
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Install ansible-core
