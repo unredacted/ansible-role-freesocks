@@ -88,8 +88,12 @@ http {
     }
 
     ssl_protocols TLSv1.2 TLSv1.3;
-{% if remnawave_nginx_ecdh_curve | length > 0 %}
-    ssl_ecdh_curve {{ remnawave_nginx_ecdh_curve }};
+{% set _groups = remnawave_nginx_ecdh_curve.split(':') | select | list %}
+{% if nginx_openssl_version is version('3.5', '<') %}
+{%   set _groups = _groups | reject('search', '(?i)mlkem') | list %}
+{% endif %}
+{% if _groups | length > 0 %}
+    ssl_ecdh_curve {{ _groups | join(':') }};
 {% endif %}
     ssl_session_cache shared:SSL:32m;
     ssl_session_timeout 1d;

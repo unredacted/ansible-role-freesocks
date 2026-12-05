@@ -46,6 +46,7 @@
     remnawave_nginx_error_log_level: "{{ _defaults.remnawave_nginx_error_log_level }}"
     remnawave_nginx_loopback_sources: "{{ _defaults.remnawave_nginx_loopback_sources }}"
     _rendered: "{{ playbook_dir }}/.nginx.rendered.conf"
+    nginx_openssl_version: "3.5.9"
     _http_routes: 2
     _grpc_routes: 1
   tasks:
@@ -95,6 +96,21 @@
               - "'worker_rlimit_nofile 44194;' in _conf"
               - "'pid /run/nginx.pid;' in _conf"
             success_msg: "nginx: origin site as default server, ACME certificate, HTTP-01."
+
+        - name: Render for OpenSSL 3.0 (Debian 12)
+          template:
+            src: "{{ playbook_dir }}/../templates/nginx/freesocks-nginx.conf.j2"
+            dest: "{{ _rendered }}.openssl30"
+          vars:
+            nginx_openssl_version: "3.0.13"
+          changed_when: false
+
+        - name: Assert OpenSSL 3.0 gets the groups it knows, without ML-KEM
+          assert:
+            that:
+              - "'ssl_ecdh_curve X25519:secp384r1:secp521r1;' in lookup('file', _rendered ~ '.openssl30')"
+              - "'MLKEM' not in lookup('file', _rendered ~ '.openssl30')"
+            success_msg: "nginx: ML-KEM groups left out on OpenSSL < 3.5."
 
         # (b)
         - name: Assert the routes
@@ -199,5 +215,8 @@
       always:
         - name: Clean up
           file:
-            path: "{{ _rendered }}"
+            path: "{{ item }}"
             state: absent
+          loop:
+            - "{{ _rendered }}"
+            - "{{ _rendered }}.openssl30"
