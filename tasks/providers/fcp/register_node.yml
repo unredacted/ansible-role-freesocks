@@ -24,6 +24,21 @@
 
 - name: Set the FCP node URL
   set_fact:
+    # What to do about FCP refusing the role on an ADOPTED node (a machine no
+    # role run set up; FCP docs/servers.md "Handing an adopted node to the node
+    # role"). FCP's own message says what differs on a mismatch.
+    _fcp_takeover_hint:
+      servers.node_adopted: >-
+        {{ node_name }} is an ADOPTED node: no role runs its machine until an admin
+        hands it over. In FCP open the node (Admin -> Servers), press "Hand this
+        node to the node role", then run again (a preview first:
+        -e freesocks_takeover_preview=true).
+      servers.takeover_mismatch: >-
+        FCP takes {{ node_name }} over only from the machine and in the mode it was
+        adopted with: check -e node_mode and the addresses this run reports
+        (node_management_address or node_address_interface, node_public_address).
+        FCP changed nothing, and the node container was not touched. If the node was not yet handed over,
+        press "Hand this node to the node role" in FCP first.
     _fcp_node_url: "{{ fcp_api_url }}/api/v1/admin/servers/{{ fcp_remnawave_panel_slug }}/nodes/by-name/{{ node_name | urlencode }}"
     _fcp_headers:
       Authorization: "Bearer {{ fcp_api_token }}"
@@ -67,7 +82,10 @@
     msg: >-
       FCP refused the enrollment of {{ node_name }}:
       {{ (_fcp_put.json.error.code if (_fcp_put.json is defined and _fcp_put.json.error is defined) else ('HTTP ' ~ (_fcp_put.status | default('unreachable')))) }}.
-      {{ (_fcp_put.json.error.message if (_fcp_put.json is defined and _fcp_put.json.error is defined) else '') }}
+      {{ (_fcp_put.json.error.message | trim('. ') ~ '.') if (_fcp_put.json is defined and _fcp_put.json.error is defined and _fcp_put.json.error.message) else '' }}
+      {{ (_fcp_takeover_hint | default({}))[_fcp_refusal] | default('') }}
+  vars:
+    _fcp_refusal: "{{ (_fcp_put.json.error.code if (_fcp_put.json is defined and _fcp_put.json.error is defined) else '') }}"
   when: _fcp_put.status | default(0) != 200
 
 - name: Follow a rename FCP made
@@ -143,6 +161,9 @@
     msg: >-
       FCP did not serve the machine configuration for {{ node_name }}:
       {{ (_fcp_boot.json.error.code if (_fcp_boot.json is defined and _fcp_boot.json.error is defined) else ('HTTP ' ~ (_fcp_boot.status | default('unreachable')))) }}.
+      {{ (_fcp_takeover_hint | default({}))[_fcp_refusal] | default('') }}
+  vars:
+    _fcp_refusal: "{{ (_fcp_boot.json.error.code if (_fcp_boot.json is defined and _fcp_boot.json.error is defined) else '') }}"
   when: _fcp_boot.status | default(0) != 200
 
 - name: Keep the machine configuration and the secret as facts

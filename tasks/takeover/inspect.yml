@@ -1,0 +1,173 @@
+---
+# tasks/takeover/inspect.yml - does this machine already run a Remnawave node
+# that the role did not set up (an ADOPTED node: a v1-era deploy or one made by
+# hand)? READ ONLY: every task here reads (slurp, stat, service and container
+# listings) and runs in a takeover preview too (takeover/preview.yml).
+#
+# A machine is the role's once a run of it reported applied to FCP
+# (.applied_revision): nothing more is looked at then, unless
+# _takeover_inspect_always (the preview). Otherwise any node container (its
+# image Remnawave's node image, or named remnanode), a compose file in the
+# install directory or a purpose an earlier release left makes the run a
+# TAKEOVER (tasks/takeover/guard.yml says what it then takes).
+#
+# Publishes (never a secret, except the one no_log fact):
+#   _takeover_role_machine   a run of the role reported applied here
+#   _takeover                this deploy takes over a node it did not set up
+#   _takeover_nodes          the node containers (fcp_takeover_nodes)
+#   _takeover_node_port      the port the running node listens on (or none)
+#   _takeover_secret_on_host the running node's panel secret (no_log)
+#   _takeover_front_running  nginx | caddy | both | none (what serves now)
+#   _takeover_front_hostname the origin name its configuration serves
+#   _takeover_front_role_config  the front server runs from the role's file
+#   _takeover_docker         {readable, error}
+#   _takeover_persisted      what the machine carries (.node_name, .node_mode,
+#                            .node_purpose, .applied_revision; '' when absent)
+
+- name: Read what the machine carries
+  slurp:
+    src: "{{ remnawave_node_install_dir }}/{{ item }}"
+  loop: [".node_name", ".node_mode", ".node_purpose", ".applied_revision"]
+  register: _takeover_identity_files
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Take what the machine carries
+  set_fact:
+    _takeover_persisted:
+      node_name: "{{ _takeover_identity_files.results[0].content | default('') | b64decode | trim }}"
+      node_mode: "{{ _takeover_identity_files.results[1].content | default('') | b64decode | trim }}"
+      node_purpose: "{{ _takeover_identity_files.results[2].content | default('') | b64decode | trim }}"
+      applied_revision: "{{ _takeover_identity_files.results[3].content | default('') | b64decode | trim }}"
+    _takeover_role_machine: "{{ (_takeover_identity_files.results[3].content | default('') | b64decode | trim | length) > 0 }}"
+
+# Defined on every run, so a second include in the same play never reads the
+# one before.
+- name: Start from nothing found
+  set_fact:
+    _takeover: false
+    _takeover_nodes: []
+    _takeover_node_port: null
+    _takeover_secret_on_host: ""
+    _takeover_front_running: none
+    _takeover_front_hostname: ""
+    _takeover_front_role_config: false
+    _takeover_docker: {readable: false, error: ""}
+  no_log: true
+
+- name: Look at the machine
+  when: not (_takeover_role_machine | bool) or (_takeover_inspect_always | default(false) | bool)
+  block:
+    - name: Read the install directory's compose file
+      stat:
+        path: "{{ remnawave_node_install_dir }}/docker-compose.yml"
+      register: _takeover_install_compose
+      become: "{{ _fcp_become | default(true) }}"
+
+    # --- the node containers ------------------------------------------------------
+    - name: List the containers
+      community.docker.docker_host_info:
+        containers: true
+        containers_all: true
+        verbose_output: true
+      register: _takeover_host
+      failed_when: false
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Is there a Docker daemon the role could not read
+      stat:
+        path: "{{ _takeover_docker_socket }}"
+      register: _takeover_socket
+
+    - name: Note what Docker answered
+      set_fact:
+        _takeover_docker:
+          readable: "{{ _takeover_host.can_talk_to_docker | default(false) | bool and _takeover_host.containers is defined }}"
+          socket: "{{ _takeover_socket.stat.exists }}"
+          error: "{{ '' if (_takeover_host.containers is defined) else (_takeover_host.msg | default('no answer')) }}"
+
+    - name: Pick the containers that may be a node
+      set_fact:
+        _takeover_candidates: >-
+          {{ (_takeover_host.containers | default([]))
+             | selectattr('Image', 'search', _takeover_node_image)
+             | map(attribute='Id') | list
+             + ((_takeover_host.containers | default([]))
+                | selectattr('Names', 'contains', '/' ~ _takeover_node_container_name)
+                | map(attribute='Id') | list) }}
+
+    # Their environment carries the panel's node secret: never shown.
+    - name: Inspect them
+      community.docker.docker_container_info:
+        name: "{{ item }}"
+      loop: "{{ _takeover_candidates | unique }}"
+      register: _takeover_inspects
+      become: "{{ _fcp_become | default(true) }}"
+      no_log: true
+
+    - name: Describe the node containers
+      set_fact:
+        _takeover_nodes: >-
+          {{ (_takeover_inspects.results | default([]))
+             | fcp_takeover_nodes(remnawave_node_install_dir, _takeover_node_image, _takeover_node_container_name) }}
+        _takeover_secret_on_host: >-
+          {{ (_takeover_inspects.results | default([]))
+             | fcp_takeover_secret(_takeover_node_image, _takeover_node_container_name) }}
+      no_log: true
+
+    - name: Forget the inspections (they carry the secret)
+      set_fact:
+        _takeover_inspects: {}
+      no_log: true
+
+    - name: Note the port the node listens on
+      set_fact:
+        _takeover_node_port: >-
+          {{ (_takeover_nodes | selectattr('running') | map(attribute='node_port') | select | list
+              + [none]) | first }}
+
+    # --- the front server -----------------------------------------------------------
+    - name: Read the services
+      service_facts:
+      when: _fcp_services is not defined
+
+    - name: Take the services
+      set_fact:
+        _takeover_services: "{{ _fcp_services if (_fcp_services is defined) else (ansible_facts.services | default({})) }}"
+
+    - name: Note which front server serves
+      set_fact:
+        _takeover_front_running: >-
+          {{ 'both' if (_takeover_service_up['nginx.service'] and _takeover_service_up['caddy.service'])
+             else 'nginx' if _takeover_service_up['nginx.service']
+             else 'caddy' if _takeover_service_up['caddy.service']
+             else 'none' }}
+      vars:
+        _takeover_service_up:
+          nginx.service: "{{ (_takeover_services['nginx.service'] | default({})).state | default('') == 'running' }}"
+          caddy.service: "{{ (_takeover_services['caddy.service'] | default({})).state | default('') == 'running' }}"
+
+    - name: Read the front server's configuration
+      slurp:
+        src: "{{ _takeover_nginx_conf if _takeover_front_running == 'nginx' else _takeover_caddyfile }}"
+      register: _takeover_front_conf
+      failed_when: false
+      become: "{{ _fcp_become | default(true) }}"
+      when: _takeover_front_running in ['nginx', 'caddy']
+
+    - name: Note the origin name it serves
+      set_fact:
+        _takeover_front_role_config: "{{ _takeover_front_conf.content is defined }}"
+        _takeover_front_hostname: >-
+          {{ (_takeover_front_conf.content | b64decode | fcp_front_hostname(_takeover_front_running))
+             if (_takeover_front_conf.content is defined) else '' }}
+      when: _takeover_front_running in ['nginx', 'caddy']
+
+    # --- what this run is ------------------------------------------------------------
+    - name: Settle whether this run takes the node over
+      set_fact:
+        _takeover: >-
+          {{ not (_takeover_role_machine | bool)
+             and ((_takeover_nodes | length > 0)
+                  or _takeover_install_compose.stat.exists
+                  or (_takeover_persisted.node_purpose | length > 0)) }}

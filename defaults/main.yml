@@ -15,6 +15,13 @@
 # wipe    retire the node: FCP tears down what it made, then the machine is
 #         cleaned up and FCP told so
 operation_mode: ""
+# Preview a deploy instead of running it: what the first real run would change
+# on this machine (compose, firewall, front server, kernel settings, packages,
+# WARP) and what would stop it, especially before taking over an adopted node
+# (README "Taking over an adopted node"). Read only: every task runs in check
+# mode, nothing is written on the machine, no container is touched, and the one
+# call to FCP is a GET of the node's view. With operation_mode=deploy.
+freesocks_takeover_preview: false
 
 # --- FCP ---------------------------------------------------------------------
 fcp_api_url: ""

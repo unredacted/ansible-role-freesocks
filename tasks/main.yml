@@ -18,6 +18,13 @@
 #            [no egress.warp] take an earlier run's WARP proxy out of the way ->
 #            report applied (and which ports the firewall lets in, and whether
 #            the WARP proxy is ready) -> [optional] wait for machine_ready
+#   takeover the first deploy on a machine that runs a node the role did not
+#            set up (an adopted node): checked first (takeover/), then the
+#            same sequence under the adopted node's name; the old node
+#            container makes way for the role's (one recreate), the front
+#            server that runs is kept
+#   preview  freesocks_takeover_preview: what that first run would change,
+#            read only (check mode, one GET to FCP), then stop
 #   update   re-pull the image, recreate, re-report applied
 #   wipe     ask FCP to retire the node; FCP tears down what it made and
 #            answers ready_to_wipe; the machine is cleaned up (the role's
@@ -58,6 +65,41 @@
       - freesocks_warp_egress in ['auto', 'off']
     fail_msg: "freesocks_warp_egress must be auto or off (got '{{ freesocks_warp_egress }}')"
 
+- name: Validate the takeover preview switch
+  assert:
+    that:
+      - not (freesocks_takeover_preview | bool) or operation_mode == 'deploy'
+    fail_msg: "freesocks_takeover_preview previews a deploy: pass operation_mode=deploy with it"
+
+# --- takeover preview: reads only, then stops ------------------------------------
+# What the first real run on this machine would change, and what would stop it
+# (tasks/takeover/preview.yml). Every task in it runs in check mode; its one
+# call to FCP is a GET. Nothing after this block runs in a preview.
+
+- name: Preview the takeover of this machine (no change, no write to FCP)
+  include_tasks:
+    file: takeover/preview.yml
+    apply:
+      check_mode: true
+  when: freesocks_takeover_preview | bool
+
+- name: End the preview here
+  meta: end_host
+  when: freesocks_takeover_preview | bool
+
+# --- takeover: a node the role did not set up ------------------------------------
+# A first deploy on a machine that already runs a Remnawave node (an ADOPTED
+# node: a v1-era deploy or one made by hand) takes it over under its FCP name
+# (tasks/takeover/). Read and checked before anything is written.
+
+- name: Look for a node the role did not set up
+  include_tasks: takeover/inspect.yml
+  when: operation_mode in ['deploy', 'update']
+
+- name: Check what a takeover needs
+  include_tasks: takeover/guard.yml
+  when: operation_mode in ['deploy', 'update']
+
 - name: Resolve the node's name and mode
   include_tasks: setup/identity.yml
 
@@ -92,6 +134,10 @@
 
     - name: Enroll with FCP and fetch the machine configuration
       include_tasks: providers/fcp/register_node.yml
+
+    - name: Check the takeover against FCP's machine configuration
+      include_tasks: takeover/after_bootstrap.yml
+      when: _takeover | default(false) | bool
 
     # Before anything listens, and before the report: FCP waits on it to move
     # a port (FCP docs/servers.md "Firewall acknowledgement").

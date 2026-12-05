@@ -35,11 +35,23 @@
 - name: Pull the node image
   include_tasks: setup/image_pull.yml
 
+# After the pull, so the node is down only between the two: a node an earlier
+# setup runs (a takeover) is stopped and removed when it is not the role's
+# compose project, its compose file set aside, so two nodes never bind the
+# node port; one in the role's project is recreated by the next task when its
+# file changed.
+- name: Make way for the role's node container (takeover)
+  include_tasks: setup/takeover_migrate.yml
+  when: _takeover | default(false) | bool
+
 - name: Bring up the node container
   community.docker.docker_compose_v2:
     project_src: "{{ remnawave_node_install_dir }}"
     state: present
-    recreate: "{{ 'always' if (compose_template.changed or (force_reinstall_remnawave | bool) or (operation_mode == 'update')) else 'auto' }}"
+    recreate: >-
+      {{ 'always' if (compose_template.changed or (force_reinstall_remnawave | bool)
+                      or (operation_mode == 'update'))
+         else 'auto' }}
   become: yes
 
 - name: Wait for the node port to open

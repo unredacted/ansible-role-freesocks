@@ -1,0 +1,613 @@
+---
+# tests/test_takeover.yml
+#
+# Offline test of taking over an ADOPTED node (a machine an earlier setup runs a
+# Remnawave node on, never run by this role) against tests/mock_fcp.py (FCP's
+# takeover rules) and tests/mock_docker.py (the node containers), each step the
+# role's own file (tests/takeover_run.yml):
+#   (a) not handed over, and FCP's view says so: the run stops before any write,
+#       naming the button; FCP was only read, the machine untouched;
+#   (b) a takeover without -e node_name stops and asks for it (never a new name);
+#   (c) the front server is kept: nginx serves the node and the inventory says
+#       caddy: stopped before any write; (c2) nginx serves another origin name
+#       than FCP's: stopped (its certificate would not be kept);
+#   (d) an FCP whose view does not say (it cannot take a node over): stopped
+#       before any write; (d2) the enrollment itself refused
+#       (servers.node_adopted) with the button to press;
+#   (e) handed over, but the run would report another management address than
+#       the one FCP's view names: stopped before any write, naming it; (e2) the
+#       enrollment itself refused (servers.takeover_mismatch) in FCP's words;
+#   (f) handed over, the same machine: enrolled under the adopted name, the
+#       panel node's current port (2223) and the node's own secret kept, the
+#       old container stopped and removed ONCE, its compose file set aside, the
+#       first applied report completes the takeover;
+#   (g) the next run is an ordinary deploy: nothing inspected or removed, the
+#       compose file unchanged;
+#   (h) a v1-era layout (the role's compose project in the install directory,
+#       a purpose file): left to compose, which rewrites it (one recreate);
+#       a stopped leftover of the same directory under another project name
+#       is removed (compose would not adopt it), the install directory's own
+#       compose file is not set aside; the purpose file goes once FCP
+#       accepted the mode.
+#
+# Run: ansible-playbook tests/test_takeover.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _fcp_port: 8831
+    _docker_port: 8832
+    _mock: "http://127.0.0.1:8831"
+    _docker: "http://127.0.0.1:8832"
+    _dir: "{{ playbook_dir }}/.takeover"
+    _root: "{{ playbook_dir }}/.takeover/root"
+    _old: "{{ playbook_dir }}/.takeover/root/srv/node"
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    operation_mode: deploy
+    fcp_api_url: "http://127.0.0.1:8831"
+    fcp_api_token: "fsv1_test_token_for_the_mock"
+    fcp_remnawave_panel_slug: "panel-t"
+    fcp_registration_retries: 3
+    fcp_registration_delay: 0
+    fcp_wait_machine_ready: true
+    fcp_firewall_backend: none
+    fcp_firewall_assume_open: true
+    node_label: ""
+    node_origin_hostname: ""
+    node_publish_ipv6: false
+    node_machine_name: "machine-t.example.org"
+    remnawave_front_server: nginx
+    remnawave_node_image: "remnawave/node:3.4.2"
+    remnawave_node_install_dir: "{{ playbook_dir }}/.takeover/root/opt/remnanode"
+    remnawave_log_dir: "{{ playbook_dir }}/.takeover/root/var/log/remnanode"
+    _fcp_root: "{{ playbook_dir }}/.takeover/root"
+    _fcp_become: false
+    _public_v6: ""
+    _adopted:
+      slug: panel-t
+      name: amber-tide-reef
+      mode: freedom-ws
+      publicV4: "203.0.113.20"
+      managementAddress: "100.64.0.9"
+      port: 2223
+      originHostname: amber.origin.example
+  environment:
+    DOCKER_HOST: "tcp://127.0.0.1:8832"
+    DOCKER_CONFIG: "{{ playbook_dir }}/.takeover/docker"
+  tasks:
+    - name: Start the mocks
+      command: "{{ item }}"
+      async: 600
+      poll: 0
+      loop:
+        - "python3 {{ playbook_dir }}/mock_fcp.py {{ _fcp_port }}"
+        - "python3 {{ playbook_dir }}/mock_docker.py {{ _docker_port }}"
+
+    - name: Wait for them
+      uri:
+        url: "{{ item }}/__state"
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+      loop: ["{{ _mock }}", "{{ _docker }}"]
+
+    - block:
+        - name: Mint panel node secrets (one panel)
+          command: "{{ ansible_playbook_python }} {{ playbook_dir }}/make_node_secret.py"
+          register: _secrets_raw
+          changed_when: false
+          no_log: true
+
+        - name: Keep two of them
+          set_fact:
+            _secret_node: "{{ (_secrets_raw.stdout | from_json).a1 }}"
+            _secret_fcp: "{{ (_secrets_raw.stdout | from_json).a2 }}"
+            _secrets_raw: {}
+          no_log: true
+
+        - name: FCP serves the second
+          uri:
+            url: "{{ _mock }}/__secret"
+            method: POST
+            body_format: json
+            body: {value: "{{ _secret_fcp }}"}
+          no_log: true
+
+        # --- the machine: a hand-made node in /srv/node, nginx in front -----------------
+        - name: Start from a clean machine
+          file:
+            path: "{{ _dir }}"
+            state: absent
+
+        - name: Make its directories
+          file:
+            path: "{{ item }}"
+            state: directory
+          loop:
+            - "{{ _dir }}/docker"
+            - "{{ _old }}"
+            - "{{ remnawave_node_install_dir }}"
+            - "{{ _root }}/etc/nginx/freesocks"
+
+        - name: An empty Docker config
+          copy:
+            content: "{}\n"
+            dest: "{{ _dir }}/docker/config.json"
+
+        - name: The node's own compose file (made by hand, quoted secret)
+          copy:
+            dest: "{{ _old }}/docker-compose.yml"
+            mode: '0600'
+            content: |
+              services:
+                remnanode:
+                  container_name: remnanode
+                  image: remnawave/node:2.1.0
+                  network_mode: host
+                  restart: always
+                  environment:
+                    - NODE_PORT=2223
+                    - SECRET_KEY="{{ _secret_node }}"
+          no_log: true
+
+        - name: nginx's configuration, the role's layout (its nginx tasks wrote it)
+          copy:
+            dest: "{{ _root }}/etc/nginx/freesocks/nginx.conf"
+            content: |
+              http {
+                  server {
+                      listen 80 default_server;
+                      server_name amber.origin.example;
+                  }
+                  server {
+                      listen 443 ssl default_server reuseport;
+                      server_name amber.origin.example;
+                      acme_certificate freesocks amber.origin.example key=ecdsa:256;
+                  }
+              }
+
+        - name: The node container and nginx running
+          set_fact:
+            _fcp_services:
+              nginx.service: {state: running}
+            _old_container:
+              Name: remnanode
+              Image: "remnawave/node:2.1.0"
+              Env: ["NODE_PORT=2223", "SECRET_KEY=\"{{ _secret_node }}\""]
+              Labels:
+                com.docker.compose.project: node
+                com.docker.compose.service: remnanode
+                com.docker.compose.project.working_dir: "{{ _old }}"
+                com.docker.compose.project.config_files: "{{ _old }}/docker-compose.yml"
+          no_log: true
+
+        - name: Docker runs it
+          uri:
+            url: "{{ _docker }}/__scenario"
+            method: POST
+            body_format: json
+            body: {containers: ["{{ _old_container }}"]}
+          no_log: true
+
+        - name: FCP adopted it (not handed over)
+          uri:
+            url: "{{ _mock }}/__adopt"
+            method: POST
+            body_format: json
+            body: "{{ _adopted }}"
+
+        - name: This run's inputs
+          set_fact:
+            node_name: amber-tide-reef
+            node_mode: freedom-ws
+            node_management_address: "100.64.0.9"
+            node_public_address: "203.0.113.20"
+
+        # (a) not handed over, and the view says so
+        - name: (a) run
+          include_tasks: takeover_run.yml
+
+        - name: (a) read the mocks
+          uri:
+            url: "{{ item }}/__state"
+          register: _st
+          loop: ["{{ _mock }}", "{{ _docker }}"]
+
+        - name: (a) assert it stopped before any write, naming the button
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('Hand this node to the node role')
+              - (_run_msg | string) is search('Nothing was changed')
+              - _st.results[0].json.requests | rejectattr('method', 'equalto', 'GET') | rejectattr('path', 'search', '^/__') | list | length == 0
+              - _st.results[1].json.container_ops | length == 0
+              - not (remnawave_node_install_dir ~ '/.node_name') is exists
+              - _takeover | bool
+              - _takeover_node_port == 2223
+              - _takeover_front_running == 'nginx'
+              - _takeover_front_hostname == 'amber.origin.example'
+            success_msg: "not handed over: stopped before any write, FCP only read."
+
+        # (b) no name given
+        - name: (b) a takeover without -e node_name
+          set_fact:
+            node_name: ""
+
+        - name: (b) run
+          include_tasks: takeover_run.yml
+
+        - name: (b) assert it asked for the adopted node's name
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('-e node_name=')
+              - not (remnawave_node_install_dir ~ '/.node_name') is exists
+            success_msg: "no name: stopped, asked for the adopted node's name."
+
+        # (c) the front server is kept
+        - name: (c) the inventory says caddy, nginx serves
+          set_fact:
+            node_name: amber-tide-reef
+            remnawave_front_server: caddy
+
+        - name: Hand the node over (the button)
+          uri:
+            url: "{{ _mock }}/__takeover"
+            method: POST
+            body_format: json
+            body: {slug: panel-t, name: amber-tide-reef, state: awaiting_role}
+
+        - name: (c) run
+          include_tasks: takeover_run.yml
+
+        - name: (c) assert nginx is kept
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('nginx serves this node and remnawave_front_server is caddy')
+              - not (remnawave_node_install_dir ~ '/.node_name') is exists
+            success_msg: "a takeover never swaps the front server: nginx stays."
+
+        - name: (c2) nginx serves another origin name
+          set_fact:
+            remnawave_front_server: nginx
+
+        - name: (c2) its configuration names other.origin.example
+          replace:
+            path: "{{ _root }}/etc/nginx/freesocks/nginx.conf"
+            regexp: 'amber\.origin\.example'
+            replace: other.origin.example
+
+        - name: (c2) run
+          include_tasks: takeover_run.yml
+
+        - name: (c2) assert the name and its certificate are kept
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('serves other.origin.example and FCP.s origin name is amber.origin.example')
+            success_msg: "another origin name: stopped before any write."
+
+        - name: (c2) put the name back
+          replace:
+            path: "{{ _root }}/etc/nginx/freesocks/nginx.conf"
+            regexp: 'other\.origin\.example'
+            replace: amber.origin.example
+
+        # (d) an FCP whose view says nothing of a takeover: it cannot take a node over
+        - name: (d) FCP neither hands it over nor says so
+          uri:
+            url: "{{ _mock }}/__takeover"
+            method: POST
+            body_format: json
+            body: {slug: panel-t, name: amber-tide-reef, state: none, hideInView: true}
+
+        - name: (d) run
+          include_tasks: takeover_run.yml
+
+        - name: (d) assert it stopped before any write
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('This FCP does not hand adopted nodes to the node role')
+              - not (remnawave_node_install_dir ~ '/.node_name') is exists
+            success_msg: "an FCP that cannot take a node over: stopped before any write."
+
+        # (d2) FCP refuses the enrollment itself (the guard bypassed): the button to press
+        - name: (d2) enroll straight away
+          block:
+            - name: (d2) enroll
+              include_role:
+                name: ansible-role-freesocks
+                tasks_from: providers/fcp/register_node.yml
+            - name: (d2) it should have failed
+              set_fact:
+                _d2_msg: ""
+          rescue:
+            - name: (d2) keep what stopped it
+              set_fact:
+                _d2_msg: "{{ ansible_failed_result.msg }}"
+
+        - name: (d2) read FCP
+          uri:
+            url: "{{ _mock }}/__state"
+          register: _st
+
+        - name: (d2) assert the enrollment was refused with the button to press
+          assert:
+            that:
+              - (_d2_msg | string) is search('servers.node_adopted')
+              - (_d2_msg | string) is search('Hand this node to the node role')
+              - _st.json.nodes['panel-t/amber-tide-reef'].takeover.state == 'none'
+              - _st.json.secrets_served == 0
+            success_msg: "FCP refused the enrollment (servers.node_adopted); the message says what to press."
+
+        - name: (d2) count FCP's writes so far
+          set_fact:
+            _writes_d2: "{{ _st.json.requests | rejectattr('method', 'equalto', 'GET') | rejectattr('path', 'search', '^/__') | list | length }}"
+
+        # (e) handed over, another management address
+        - name: (e) handed over; the run would report another management address
+          set_fact:
+            node_management_address: "100.64.0.99"
+
+        - name: (e) the button
+          uri:
+            url: "{{ _mock }}/__takeover"
+            method: POST
+            body_format: json
+            body: {slug: panel-t, name: amber-tide-reef, state: awaiting_role}
+
+        - name: (e) run
+          include_tasks: takeover_run.yml
+
+        - name: (e) read the mocks
+          uri:
+            url: "{{ item }}/__state"
+          register: _st
+          loop: ["{{ _mock }}", "{{ _docker }}"]
+
+        - name: (e) assert it stopped before any write, naming the address FCP takes
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('FCP takes the node over only from 100.64.0.9, and this run would report 100.64.0.99')
+              - (_run_msg | string) is search('node_management_address=100.64.0.9')
+              - _st.results[0].json.requests | rejectattr('method', 'equalto', 'GET') | rejectattr('path', 'search', '^/__') | list | length == _writes_d2 | int
+              - _st.results[1].json.container_ops | length == 0
+              - not (remnawave_node_install_dir ~ '/.node_name') is exists
+            success_msg: "another management address: stopped before any write, naming the one FCP takes."
+
+        # (e2) FCP refuses another machine itself (the guard bypassed)
+        - name: (e2) enroll straight away
+          block:
+            - name: (e2) enroll
+              include_role:
+                name: ansible-role-freesocks
+                tasks_from: providers/fcp/register_node.yml
+              vars:
+                remnawave_node_address_effective: "100.64.0.99"
+            - name: (e2) it should have failed
+              set_fact:
+                _e2_msg: ""
+          rescue:
+            - name: (e2) keep what stopped it
+              set_fact:
+                _e2_msg: "{{ ansible_failed_result.msg }}"
+
+        - name: (e2) read FCP
+          uri:
+            url: "{{ _mock }}/__state"
+          register: _st
+
+        - name: (e2) assert FCP refused another machine
+          assert:
+            that:
+              - (_e2_msg | string) is search('servers.takeover_mismatch')
+              - (_e2_msg | string) is search('not the machine the node was adopted with')
+              - _st.json.nodes['panel-t/amber-tide-reef'].takeover.state == 'awaiting_role'
+              - _st.json.secrets_served == 0
+            success_msg: "another machine: FCP refused it (servers.takeover_mismatch), and said why."
+
+        # (f) the same machine
+        - name: (f) the same machine
+          set_fact:
+            node_management_address: "100.64.0.9"
+
+        - name: (f) run
+          include_tasks: takeover_run.yml
+
+        - name: (f) the run went through
+          assert:
+            that:
+              - not _run_failed
+            fail_msg: "{{ _run_msg }}"
+
+        - name: (f) read what it left
+          set_fact:
+            _f_compose: "{{ lookup('file', remnawave_node_install_dir ~ '/docker-compose.yml') }}"
+            _f_choice: "{{ _remnanode_secret_choice }}"
+            _f_changed: "{{ compose_template.changed }}"
+          no_log: true
+
+        - name: (f) read the mocks
+          uri:
+            url: "{{ item }}/__state"
+          register: _st
+          loop: ["{{ _mock }}", "{{ _docker }}"]
+
+        - name: (f) assert the takeover so far
+          assert:
+            that:
+              - node_name == 'amber-tide-reef'
+              - _fcp_bootstrap.nodePort | int == 2223
+              - _fcp_bootstrap.ingress.hostname == 'amber.origin.example'
+              - _st.results[0].json.nodes['panel-t/amber-tide-reef'].takeover.state == 'enrolled'
+              - _st.results[0].json.nodes | length == 1
+              - "'NODE_PORT=2223' in _f_compose"
+              - "('SECRET_KEY=' ~ _secret_node) in _f_compose"
+              - _f_choice == 'kept'
+              - _f_changed | bool
+              - "_st.results[1].json.container_ops == [{'op': 'stop', 'name': 'remnanode'}, {'op': 'remove', 'name': 'remnanode'}]"
+              - _st.results[1].json.containers | length == 0
+              - not (_old ~ '/docker-compose.yml') is exists
+              - (_old ~ '/docker-compose.yml.pre-takeover') is exists
+              - lookup('file', remnawave_node_install_dir ~ '/.node_mode') == 'freedom-ws'
+            success_msg: >-
+              enrolled under the adopted name, port 2223 and the node's own secret kept,
+              the old container stopped and removed once, its compose file set aside.
+          no_log: true
+
+        - name: (f) compose brings the role's container up (as docker compose would)
+          uri:
+            url: "{{ _docker }}/__container"
+            method: POST
+            body_format: json
+            body:
+              Name: remnanode
+              Image: "remnawave/node:3.4.2"
+              Env: ["NODE_PORT=2223"]
+              Labels:
+                com.docker.compose.project: remnanode
+                com.docker.compose.project.working_dir: "{{ remnawave_node_install_dir }}"
+                com.docker.compose.project.config_files: "{{ remnawave_node_install_dir }}/docker-compose.yml"
+
+        - name: (f) report applied
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+
+        - name: (f) read FCP
+          uri:
+            url: "{{ _mock }}/__state"
+          register: _st
+
+        - name: (f) assert the first applied report completed the takeover
+          assert:
+            that:
+              - _st.json.nodes['panel-t/amber-tide-reef'].takeover.state == 'done'
+              - lookup('file', remnawave_node_install_dir ~ '/.applied_revision') == '4'
+              - _fcp_view.json.stage == 'live'
+            success_msg: "the first applied report completed the takeover."
+
+        # (g) the next run
+        - name: (g) the next deploy
+          include_tasks: takeover_run.yml
+
+        - name: (g) read Docker
+          uri:
+            url: "{{ _docker }}/__state"
+          register: _st
+
+        - name: (g) assert it is an ordinary deploy
+          assert:
+            that:
+              - not _run_failed
+              - not (_takeover | bool)
+              - _takeover_role_machine | bool
+              - _takeover_nodes | length == 0
+              - not (compose_template.changed | bool)
+              - _st.json.container_ops | length == 2
+              - _st.json.containers | length == 1
+            success_msg: "the next run: no takeover, nothing removed, the compose file unchanged (no recreate)."
+
+        # (h) a v1-era layout: the role's compose project in the install directory
+        - name: (h) a v1-era machine
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: absent
+
+        - name: (h) its install directory
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: directory
+
+        - name: (h) its files (compose, name, purpose)
+          copy:
+            dest: "{{ remnawave_node_install_dir }}/{{ item.file }}"
+            content: "{{ item.content }}"
+            mode: '0640'
+          loop:
+            - file: docker-compose.yml
+              content: |
+                services:
+                  remnanode:
+                    image: remnawave/node:1.6.0
+                    container_name: remnanode
+                    network_mode: host
+                    environment:
+                      - NODE_PORT=2223
+                      - SECRET_KEY={{ _secret_node }}
+            - {file: .node_name, content: "birch-vale-moss\n"}
+            - {file: .node_purpose, content: "front\n"}
+          loop_control:
+            label: "{{ item.file }}"
+          no_log: true
+
+        - name: (h) Docker runs it in the role's project
+          uri:
+            url: "{{ _docker }}/__scenario"
+            method: POST
+            body_format: json
+            body:
+              containers:
+                - Name: remnanode
+                  Image: "remnawave/node:1.6.0"
+                  Env: ["NODE_PORT=2223", "SECRET_KEY={{ _secret_node }}"]
+                  Labels:
+                    com.docker.compose.project: remnanode
+                    com.docker.compose.project.working_dir: "{{ remnawave_node_install_dir }}"
+                    com.docker.compose.project.config_files: "{{ remnawave_node_install_dir }}/docker-compose.yml"
+                # A leftover from the same directory under another project
+                # name (`docker compose -p`): compose would not adopt it.
+                - Name: remnanode-custom
+                  Image: "remnawave/node:1.5.0"
+                  State: exited
+                  Labels:
+                    com.docker.compose.project: custom
+                    com.docker.compose.project.working_dir: "{{ remnawave_node_install_dir }}"
+                    com.docker.compose.project.config_files: "{{ remnawave_node_install_dir }}/docker-compose.yml"
+          no_log: true
+
+        - name: (h) FCP adopted it and an admin handed it over
+          uri:
+            url: "{{ _mock }}/__adopt"
+            method: POST
+            body_format: json
+            body: "{{ _adopted | combine({'name': 'birch-vale-moss', 'takeover': 'awaiting_role'}) }}"
+
+        - name: (h) this run's inputs
+          set_fact:
+            node_name: birch-vale-moss
+            node_mode: freedom-ws
+
+        - name: (h) run
+          include_tasks: takeover_run.yml
+
+        - name: (h) read Docker
+          uri:
+            url: "{{ _docker }}/__state"
+          register: _st
+
+        - name: (h) assert the v1 layout was taken over in place
+          assert:
+            that:
+              - not _run_failed
+              - _takeover | bool
+              - _takeover_nodes | selectattr('role_layout') | map(attribute='name') | list == ['remnanode']
+              - "_st.json.container_ops == [{'op': 'remove', 'name': 'remnanode-custom'}]"
+              - (remnawave_node_install_dir ~ '/docker-compose.yml') is exists
+              - compose_template.changed | bool
+              - "'image: remnawave/node:3.4.2' in lookup('file', remnawave_node_install_dir ~ '/docker-compose.yml')"
+              - not (remnawave_node_install_dir ~ '/.node_purpose') is exists
+            fail_msg: "{{ _run_msg }}"
+            success_msg: "v1 layout: nothing removed, the compose file rewritten (compose recreates the container once)."
+      always:
+        - name: Stop the mocks
+          shell: "pkill -f '[m]ock_fcp.py {{ _fcp_port }}' ; pkill -f '[m]ock_docker.py {{ _docker_port }}' ; true"
+
+        - name: Remove the scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: absent

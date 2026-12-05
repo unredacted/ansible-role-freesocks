@@ -1,0 +1,343 @@
+---
+# tests/test_takeover_preview.yml
+#
+# Offline test of the takeover preview (freesocks_takeover_preview), the whole
+# role run as a playbook runs it, against tests/mock_fcp.py and
+# tests/mock_docker.py, on a scratch machine: a node made by hand in /srv/node,
+# nginx in front (the role's configuration), the kernel's defaults.
+#   (a) the static guard (tests/preview_guard.py): every task the preview
+#       reaches only reads, the one uri is a GET, main.yml runs nothing that
+#       writes before it and ends the host after it; (a2) the guard catches a
+#       `command` planted in a file the preview includes;
+#   (b) a node not handed over: the preview lists what the real run would
+#       change, then fails on what would stop it (the button);
+#   (b2) handed over, but the run would report another management address
+#       than the one FCP compares: the preview fails naming the one to set;
+#   (c) handed over: the preview succeeds and ends the host (nothing after it
+#       runs), its report naming the compose change (port, image; the node
+#       secret, written `- "SECRET_KEY=…"`, never shown), the old container's
+#       removal, the front kept on nginx with its certificate and the restart
+#       its missing unit drop-in costs, the firewall, the kernel settings, the
+#       packages (Docker and its Compose plugin found) and WARP;
+#   (d) across both: FCP got GETs only (no PUT, bootstrap, applied), Docker no
+#       container write, and every file under the scratch machine is exactly
+#       what it was (content and modification time).
+#
+# end_host ends a play for the host, so each case is a play of its own.
+#
+# Run: ansible-playbook tests/test_takeover_preview.yml
+
+- name: Set up the machine and the mocks; the static guard
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [takeover_preview_vars.yml]
+  tasks:
+    # (a) the static guard
+    - name: (a) run the static guard
+      command: "{{ ansible_playbook_python }} {{ playbook_dir }}/preview_guard.py {{ playbook_dir }}/.."
+      register: _guard
+      changed_when: false
+
+    - name: (a2) a copy of the role with a command planted in a file the preview includes
+      shell: |
+        set -e
+        rm -rf "{{ _dir }}-planted" && mkdir -p "{{ _dir }}-planted"
+        cp -R "{{ playbook_dir }}/../tasks" "{{ _dir }}-planted/tasks"
+        printf '%s\n' '' '- name: A write' '  command: touch /tmp/planted' >> "{{ _dir }}-planted/tasks/takeover/inspect.yml"
+      changed_when: false
+
+    - name: (a2) run the guard on it
+      command: "{{ ansible_playbook_python }} {{ playbook_dir }}/preview_guard.py {{ _dir }}-planted"
+      register: _guard_planted
+      changed_when: false
+      failed_when: false
+
+    - name: (a) assert the guard passes the role and catches the plant
+      assert:
+        that:
+          - _guard.rc == 0
+          - _guard_planted.rc == 1
+          - _guard_planted.stdout is search("takeover/inspect.yml.*'A write'.*module command may write")
+        success_msg: "the preview reads only; a planted command is caught."
+
+    - name: Remove the planted copy
+      file:
+        path: "{{ _dir }}-planted"
+        state: absent
+
+    # --- the machine ------------------------------------------------------------------
+    - name: Start the mocks
+      command: "{{ item }}"
+      async: 600
+      poll: 0
+      loop:
+        - "python3 {{ playbook_dir }}/mock_fcp.py {{ _fcp_port }}"
+        - "python3 {{ playbook_dir }}/mock_docker.py {{ _docker_port }}"
+
+    - name: Wait for them
+      uri:
+        url: "{{ item }}/__state"
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+      loop: ["{{ _mock }}", "{{ _docker }}"]
+
+    - name: Start from a clean machine
+      file:
+        path: "{{ _dir }}"
+        state: absent
+
+    - name: Make its directories
+      file:
+        path: "{{ item }}"
+        state: directory
+      loop:
+        - "{{ _dir }}/docker"
+        - "{{ _old }}"
+        - "{{ remnawave_node_install_dir }}"
+        - "{{ _root }}/etc/nginx/freesocks"
+        - "{{ _root }}/etc/ufw"
+        - "{{ _root }}/var/lib/nginx-acme/freesocks"
+        - "{{ _root }}/proc/sys/net/core"
+        - "{{ _root }}/proc/sys/net/ipv4"
+        - "{{ _root }}/proc/sys/fs"
+        - "{{ _root }}/usr/bin"
+        - "{{ _root }}/usr/libexec/docker/cli-plugins"
+
+    - name: Write the machine's files
+      copy:
+        dest: "{{ item.path }}"
+        content: "{{ item.content }}"
+      loop:
+        - {path: "{{ _dir }}/docker/config.json", content: "{}\n"}
+        - path: "{{ _old }}/docker-compose.yml"
+          content: |
+            services:
+              remnanode:
+                container_name: remnanode
+                image: remnawave/node:2.1.0
+                network_mode: host
+                restart: always
+                environment:
+                  - NODE_PORT=2223
+                  - "SECRET_KEY=not-a-real-secret"
+        - path: "{{ _root }}/etc/nginx/freesocks/nginx.conf"
+          content: |
+            http {
+                server {
+                    listen 443 ssl default_server reuseport;
+                    server_name amber.origin.example;
+                    acme_certificate freesocks amber.origin.example key=ecdsa:256;
+                }
+            }
+        - {path: "{{ _root }}/var/lib/nginx-acme/freesocks/amber.origin.example.crt", content: "certificate\n"}
+        - {path: "{{ _root }}/etc/ufw/ufw.conf", content: "ENABLED=yes\nLOGLEVEL=off\n"}
+        - {path: "{{ _root }}/proc/sys/net/core/rmem_max", content: "212992\n"}
+        - {path: "{{ _root }}/proc/sys/net/core/wmem_max", content: "212992\n"}
+        - {path: "{{ _root }}/proc/sys/net/ipv4/tcp_congestion_control", content: "cubic\n"}
+        - {path: "{{ _root }}/proc/sys/net/core/default_qdisc", content: "pfifo_fast\n"}
+        - {path: "{{ _root }}/proc/sys/net/ipv4/tcp_tw_reuse", content: "2\n"}
+        - {path: "{{ _root }}/proc/sys/fs/nr_open", content: "1048576\n"}
+        - {path: "{{ _root }}/usr/bin/docker", content: "docker\n"}
+        - {path: "{{ _root }}/usr/libexec/docker/cli-plugins/docker-compose", content: "compose\n"}
+      loop_control:
+        label: "{{ item.path | basename }}"
+
+    - name: Docker runs the node
+      uri:
+        url: "{{ _docker }}/__scenario"
+        method: POST
+        body_format: json
+        body:
+          containers:
+            - Name: remnanode
+              Image: "remnawave/node:2.1.0"
+              Env: ["NODE_PORT=2223", "SECRET_KEY=\"not-a-real-secret\""]
+              Labels:
+                com.docker.compose.project: node
+                com.docker.compose.project.working_dir: "{{ _old }}"
+                com.docker.compose.project.config_files: "{{ _old }}/docker-compose.yml"
+
+    - name: FCP adopted it (not handed over yet)
+      uri:
+        url: "{{ _mock }}/__adopt"
+        method: POST
+        body_format: json
+        body: "{{ _adopted }}"
+
+    - name: Note every file of the machine (content and time)
+      find:
+        paths: "{{ _root }}"
+        recurse: true
+        hidden: true
+        get_checksum: true
+      register: _before
+
+- name: (b) the preview of a node not handed over
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [takeover_preview_vars.yml]
+  environment:
+    DOCKER_HOST: "tcp://127.0.0.1:8834"
+    DOCKER_CONFIG: "{{ playbook_dir }}/.takeover-preview/docker"
+  tasks:
+    - block:
+        - name: (b) preview
+          include_role:
+            name: ansible-role-freesocks
+        - name: (b) it should have failed
+          set_fact:
+            _b_failed: false
+      rescue:
+        - name: (b) keep what stopped it
+          set_fact:
+            _b_failed: true
+            _b_msg: "{{ ansible_failed_result.msg }}"
+            _b_report: "{{ _takeover_report | default([]) }}"
+
+    - name: (b) assert it reported, then failed on the button
+      assert:
+        that:
+          - _b_failed
+          - (_b_msg | string) is search('The real run would stop here')
+          - (_b_msg | string) is search('Hand this node to the node role')
+          - (_b_report | join('\n')) is search('NOT handed to the node role')
+        success_msg: "not handed over: the preview says what it would change, and why the real run would stop."
+
+    - name: Hand the node over (the button)
+      uri:
+        url: "{{ _mock }}/__takeover"
+        method: POST
+        body_format: json
+        body: {slug: panel-p, name: amber-tide-reef, state: awaiting_role}
+
+- name: (b2) handed over, but the run would report another management address
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [takeover_preview_vars.yml]
+  environment:
+    DOCKER_HOST: "tcp://127.0.0.1:8834"
+    DOCKER_CONFIG: "{{ playbook_dir }}/.takeover-preview/docker"
+  tasks:
+    - block:
+        - name: (b2) preview
+          include_role:
+            name: ansible-role-freesocks
+          vars:
+            node_management_address: "100.64.0.99"
+        - name: (b2) it should have failed
+          set_fact:
+            _b2_failed: false
+      rescue:
+        - name: (b2) keep what stopped it
+          set_fact:
+            _b2_failed: true
+            _b2_msg: "{{ ansible_failed_result.msg }}"
+
+    - name: (b2) assert it names the address FCP compares
+      assert:
+        that:
+          - _b2_failed
+          - (_b2_msg | string) is search('FCP takes the node over only from 100.64.0.9, and this run would report 100.64.0.99')
+          - (_b2_msg | string) is search('node_management_address=100.64.0.9')
+        success_msg: "another management address: the preview says FCP would refuse it, and what to set."
+
+- name: (c) the preview of a node handed over
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [takeover_preview_vars.yml]
+  environment:
+    DOCKER_HOST: "tcp://127.0.0.1:8834"
+    DOCKER_CONFIG: "{{ playbook_dir }}/.takeover-preview/docker"
+  tasks:
+    - name: (c) preview (ends the host)
+      include_role:
+        name: ansible-role-freesocks
+
+    - name: (c) never reached
+      set_fact:
+        _c_past_the_end: true
+
+- name: (c, d) what the previews did, and did not
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [takeover_preview_vars.yml]
+  tasks:
+    - block:
+        - name: Read the mocks
+          uri:
+            url: "{{ item }}/__state"
+          register: _st
+          loop: ["{{ _mock }}", "{{ _docker }}"]
+
+        - name: Note every file of the machine again
+          find:
+            paths: "{{ _root }}"
+            recurse: true
+            hidden: true
+            get_checksum: true
+          register: _after
+
+        - name: Show the report
+          debug:
+            msg: "{{ _takeover_report }}"
+
+        - name: (c) assert the report
+          assert:
+            that:
+              - _c_past_the_end is not defined
+              - _takeover_problems | length == 0
+              - _r is search('the run TAKES IT OVER')
+              - _r is search('FCP. amber-tide-reef serves freedom-ws, stage live, node port 2223, origin name amber.origin.example')
+              - _r is search('FCP. takeover awaiting_role')
+              - _r is search('Node container remnanode. remnawave/node:2.1.0, running, port 2223, from .*/srv/node. STOPPED AND REMOVED')
+              - _r is search('docker-compose.yml is set aside as .*docker-compose.yml.pre-takeover')
+              - _r is search('[+] image. remnawave/node:3.4.2')
+              - _r is search('[+] - NFTABLES_LOGGING=false')
+              - _r is not search('NODE_PORT=2223')
+              - _r is not search('not-a-real-secret')
+              - _r is search('Container. recreated once')
+              - _r is search('Firewall .ufw.. the role.s own object /etc/ufw/applications.d/freesocks-fcp is CREATED, letting in 443/tcp')
+              - _r is search('Front server. nginx runs and is KEPT .the role.s configuration., serving amber.origin.example; .* certificate is kept')
+              - _r is search('tcp_congestion_control cubic -> bbr')
+              - _r is search('tcp_tw_reuse 2 -> 1')
+              - _r is search('rmem_max 212992 -> 16777216')
+              - _r is search('Packages. would install expect[.]')
+              - _r is search('nginx RESTARTS once, so its open sessions drop once. the role.s unit drop-in /etc/systemd/system/nginx.service.d/freesocks.conf is written')
+              - _r is search('WARP egress. decided by FCP.s bootstrap answer')
+              - _r is search('Nothing stops the real run')
+            fail_msg: "{{ _takeover_report }}"
+            success_msg: "the report names the compose, container, firewall, front, kernel, package and WARP changes."
+          vars:
+            _r: "{{ _takeover_report | join('\n') }}"
+
+        - name: (d) assert nothing was written, on the machine or to FCP
+          assert:
+            that:
+              - _fcp_calls | length > 0
+              - _fcp_calls | rejectattr('method', 'equalto', 'GET') | list | length == 0
+              - _st.results[0].json.secrets_served == 0
+              - _st.results[0].json.nodes['panel-p/amber-tide-reef'].takeover.state == 'awaiting_role'
+              - _st.results[1].json.container_ops | length == 0
+              - _st.results[1].json.containers | length == 1
+              - _before.files | map(attribute='path') | sort == _after.files | map(attribute='path') | sort
+              - _before.files | sort(attribute='path') | map(attribute='checksum') | list == _after.files | sort(attribute='path') | map(attribute='checksum') | list
+              - _before.files | sort(attribute='path') | map(attribute='mtime') | list == _after.files | sort(attribute='path') | map(attribute='mtime') | list
+              - _before.files | length >= 12
+            success_msg: "both previews: GETs only to FCP, no container write, every file as it was."
+          vars:
+            _fcp_calls: "{{ _st.results[0].json.requests | rejectattr('path', 'search', '^/__') | list }}"
+      always:
+        - name: Stop the mocks
+          shell: "pkill -f '[m]ock_fcp.py {{ _fcp_port }}' ; pkill -f '[m]ock_docker.py {{ _docker_port }}' ; true"
+
+        - name: Remove the scratch machine
+          file:
+            path: "{{ _dir }}"
+            state: absent

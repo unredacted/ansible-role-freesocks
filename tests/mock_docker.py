@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""A mock Docker Engine API for the role's offline tests (tests/test_image_pull.yml).
+"""A mock Docker Engine API for the role's offline tests (tests/test_image_pull.yml,
+tests/test_takeover.yml, tests/test_takeover_preview.yml).
 
-Implements only what tasks/setup/image_pull.yml calls through community.docker
-(docker_image_info; docker_image pull, tag and absent), answering the way
+Implements only what the role calls through community.docker: the image pull
+(tasks/setup/image_pull.yml: docker_image_info; docker_image pull, tag and
+absent) and the takeover of a machine an earlier setup runs a node on
+(tasks/takeover/inspect.yml: docker_host_info, docker_container_info;
+tasks/setup/takeover_migrate.yml: docker_container absent), answering the way
 dockerd does:
 
   GET    /_ping, /version                   the client's handshake
@@ -11,8 +15,16 @@ dockerd does:
   POST   /images/create?fromImage=&tag=     a pull, answered from the scenario
   POST   /images/{name}/tag?repo=&tag=      tag (the tag moves off any other image)
   DELETE /images/{name}                     untag (the image goes with its last tag)
-  GET    /__state                           test hook: the images and every pull
+  GET    /info                              docker_host_info's host part
+  GET    /containers/json                   the container list (all=1: stopped ones too)
+  GET    /containers/{id or name}/json      inspect (404 when absent)
+  POST   /containers/{id}/stop              stop (recorded)
+  DELETE /containers/{id}                   remove (recorded; force=1 stops it first)
+  GET    /__state                           test hook: the images, every pull, the
+                                            containers and every container write
   POST   /__scenario {...}                  test hook: start over with this scenario
+  POST   /__container {...}                 test hook: a container appears (as
+                                            `docker compose up` would make it)
 
 Every pull is recorded: the reference, where it went (hub, mirror or other),
 the user its X-Registry-Auth carried and whether its token was the right one
@@ -29,6 +41,13 @@ Scenario:
   mirror_prefix  "mirror.example:5000"
   hub_token      "..."                      a Docker Hub pull that carries a login
                                             must carry this token (401 otherwise)
+  containers     [{Name, Image, State?, Env?, Labels?}]
+                                            containers there before the run
+                                            (State running by default)
+
+Every container write (stop, remove) is kept in `container_ops` as
+{op, name}; a test asserts a preview made none, and a takeover one stop and
+one remove of the old node.
 
 Outcomes:
   ok             the image is pulled (its progress streamed, chunked like dockerd)
@@ -116,9 +135,57 @@ def reset(scenario):
         "mirror_prefix": "mirror.example:5000", "hub_token": None,
     }
     STATE["scenario"].update(scenario)
-    STATE.update({"images": {}, "pulls": [], "counts": {"hub": 0, "mirror": 0, "other": 0}, "unknown": []})
+    STATE.update({"images": {}, "pulls": [], "counts": {"hub": 0, "mirror": 0, "other": 0}, "unknown": [],
+                  "containers": {}, "container_ops": []})
     for ref in STATE["scenario"].get("images", []):
         add_tag(image_id(ref), normalize(ref))
+    for c in STATE["scenario"].get("containers", []):
+        add_container(c)
+
+
+def add_container(c):
+    """A container as dockerd keeps it; its id is derived from its name."""
+    name = c["Name"].lstrip("/")
+    cid = hashlib.sha256(("container:" + name).encode()).hexdigest()
+    STATE["containers"][cid] = {
+        "Id": cid, "Name": name, "Image": c["Image"], "State": c.get("State", "running"),
+        "Env": list(c.get("Env", [])), "Labels": dict(c.get("Labels", {})),
+    }
+    return STATE["containers"][cid]
+
+
+def find_container(ref):
+    ref = ref.lstrip("/")
+    for c in STATE["containers"].values():
+        if c["Id"] == ref or c["Name"] == ref or (len(ref) >= 12 and c["Id"].startswith(ref)):
+            return c
+    return None
+
+
+def listed(c):
+    """A container as GET /containers/json lists it."""
+    return {
+        "Id": c["Id"], "Names": ["/" + c["Name"]], "Image": c["Image"], "ImageID": image_id(c["Image"]),
+        "Command": "/usr/local/bin/docker-entrypoint.sh", "Created": 1767225600,
+        "State": c["State"], "Status": "Up 3 days" if c["State"] == "running" else "Exited (0) 1 day ago",
+        "Ports": [], "Labels": c["Labels"], "HostConfig": {"NetworkMode": "host"},
+        "NetworkSettings": {"Networks": {}}, "Mounts": [],
+    }
+
+
+def inspected(c):
+    """A container as GET /containers/{id}/json answers it."""
+    running = c["State"] == "running"
+    return {
+        "Id": c["Id"], "Name": "/" + c["Name"], "Image": image_id(c["Image"]), "RestartCount": 0,
+        "Created": "2026-01-01T00:00:00Z",
+        "State": {"Status": c["State"], "Running": running, "Paused": False, "Restarting": False,
+                  "Dead": False, "Pid": 4242 if running else 0, "ExitCode": 0,
+                  "StartedAt": "2026-01-01T00:00:00Z", "FinishedAt": "0001-01-01T00:00:00Z"},
+        "Config": {"Image": c["Image"], "Env": c["Env"], "Labels": c["Labels"], "Hostname": c["Name"]},
+        "HostConfig": {"NetworkMode": "host", "RestartPolicy": {"Name": "always", "MaximumRetryCount": 0}},
+        "NetworkSettings": {"Networks": {}}, "Mounts": [],
+    }
 
 
 def hosts_lines():
@@ -179,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, b"OK")
 
     def do_GET(self):
-        path, _, _ = self._request()
+        path, query, _ = self._request()
         with LOCK:
             if path == "/_ping":
                 return self._send(200, b"OK")
@@ -188,6 +255,19 @@ class Handler(BaseHTTPRequestHandler):
                                         "Os": "linux", "Arch": "amd64", "KernelVersion": "6.1.0"})
             if path == "/__state":
                 return self._send(200, STATE)
+            if path == "/info":
+                return self._send(200, {"ID": "MOCK", "Containers": len(STATE["containers"]),
+                                        "ServerVersion": "27.5.1", "OperatingSystem": "mock"})
+            if path == "/containers/json":
+                every = query.get("all") in ("1", "true", "True")
+                return self._send(200, [listed(c) for c in STATE["containers"].values()
+                                        if every or c["State"] == "running"])
+            m = re.match(r"^/containers/(.+)/json$", path)
+            if m:
+                c = find_container(m.group(1))
+                if not c:
+                    return self._send(404, {"message": "No such container: %s" % m.group(1)})
+                return self._send(200, inspected(c))
             if path == "/images/json":
                 return self._send(200, [dict(i, RepoDigests=[], Created=0, Size=0) for i in STATE["images"].values()])
             m = re.match(r"^/images/(.+)/json$", path)
@@ -199,8 +279,19 @@ class Handler(BaseHTTPRequestHandler):
             self._unknown(path)
 
     def do_DELETE(self):
-        path, _, _ = self._request()
+        path, query, _ = self._request()
         with LOCK:
+            m = re.match(r"^/containers/([^/]+)$", path)
+            if m:
+                c = find_container(m.group(1))
+                if not c:
+                    return self._send(404, {"message": "No such container: %s" % m.group(1)})
+                if c["State"] == "running" and query.get("force") not in ("1", "true", "True"):
+                    return self._send(409, {"message": "cannot remove container %s: container is running: "
+                                                       "stop the container before removing or force remove" % c["Name"]})
+                STATE["container_ops"].append({"op": "remove", "name": c["Name"]})
+                del STATE["containers"][c["Id"]]
+                return self._send(204)
             m = re.match(r"^/images/(.+)$", path)
             if not m:
                 return self._unknown(path)
@@ -221,6 +312,19 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/__scenario":
                 reset(json.loads(body or b"{}"))
                 return self._send(200, STATE["scenario"])
+            if path == "/__container":
+                c = add_container(json.loads(body or b"{}"))
+                return self._send(200, {"Id": c["Id"]})
+            m = re.match(r"^/containers/([^/]+)/stop$", path)
+            if m:
+                c = find_container(m.group(1))
+                if not c:
+                    return self._send(404, {"message": "No such container: %s" % m.group(1)})
+                STATE["container_ops"].append({"op": "stop", "name": c["Name"]})
+                if c["State"] != "running":
+                    return self._send(304)
+                c["State"] = "exited"
+                return self._send(204)
             if path == "/images/create":
                 return self._pull(query)
             m = re.match(r"^/images/(.+)/tag$", path)
