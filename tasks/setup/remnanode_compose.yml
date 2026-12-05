@@ -14,7 +14,9 @@
 # The reasons are in filter_plugins/fcp_node_secret.py. Every step that holds
 # a secret is no_log; only the reason code is shown.
 #
-# Registers compose_template (the render) for tasks/setup/remnawave.yml.
+# Registers compose_template (the render) and sets _remnanode_compose_recreate
+# (what docker compose reads changed: recreate the container) for
+# tasks/setup/remnawave.yml.
 
 - name: Read the node's compose file
   slurp:
@@ -59,6 +61,17 @@
   when: _remnanode_secret_choice == 'kept'
   no_log: true
 
+# What docker compose reads from the file now (comments and spacing left out,
+# the secret in): a rewrite that leaves it the same, such as a comment a newer
+# template adds, does not recreate the container (setup/remnawave.yml).
+- name: Note what the node's compose file says
+  set_fact:
+    _remnanode_compose_before: >-
+      {{ ((_remnanode_compose_current.content | b64decode)
+          if (_remnanode_compose_current.content is defined) else '')
+         | fcp_compose_digest }}
+  no_log: true
+
 - name: Forget the secret read from the node
   set_fact:
     _remnanode_secret_on_host: ""
@@ -81,3 +94,27 @@
   become: "{{ _fcp_become | default(true) }}"
   register: compose_template
   no_log: true # the rendered file carries the panel-wide node secret
+
+- name: Read the file as written
+  slurp:
+    src: "{{ remnawave_node_install_dir }}/docker-compose.yml"
+  register: _remnanode_compose_written
+  become: "{{ _fcp_become | default(true) }}"
+  no_log: true # it carries the node's secret
+  when: compose_template is changed
+
+- name: Decide whether the container is recreated
+  set_fact:
+    _remnanode_compose_recreate: >-
+      {{ (compose_template is changed)
+         and ((_remnanode_compose_written.content | b64decode | fcp_compose_digest) != _remnanode_compose_before) }}
+    _remnanode_compose_written: {}
+    _remnanode_compose_before: ""
+  no_log: true
+
+- name: Say what the rewrite changed
+  debug:
+    msg: >-
+      Compose file rewritten: {{ 'its settings changed, so the container is recreated'
+      if (_remnanode_compose_recreate | bool) else 'comments or spacing only, so the container is left running' }}.
+  when: compose_template is changed

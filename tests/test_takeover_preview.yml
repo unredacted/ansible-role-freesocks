@@ -18,7 +18,8 @@
 #       secret, written `- "SECRET_KEY=…"`, never shown), the old container's
 #       removal, the front kept on nginx with its certificate and the restart
 #       its missing unit drop-in costs, the firewall, the kernel settings, the
-#       packages (Docker and its Compose plugin found) and WARP;
+#       packages (Docker and its Compose plugin found) and WARP; the kernel
+#       drop-in, the BBR boot module file and the default route's interface;
 #   (d) across both: FCP got GETs only (no PUT, bootstrap, applied), Docker no
 #       container write, and every file under the scratch machine is exactly
 #       what it was (content and modification time).
@@ -103,6 +104,7 @@
         - "{{ _root }}/proc/sys/net/core"
         - "{{ _root }}/proc/sys/net/ipv4"
         - "{{ _root }}/proc/sys/fs"
+        - "{{ _root }}/proc/net"
         - "{{ _root }}/usr/bin"
         - "{{ _root }}/usr/libexec/docker/cli-plugins"
 
@@ -140,6 +142,10 @@
         - {path: "{{ _root }}/proc/sys/net/core/default_qdisc", content: "pfifo_fast\n"}
         - {path: "{{ _root }}/proc/sys/net/ipv4/tcp_tw_reuse", content: "2\n"}
         - {path: "{{ _root }}/proc/sys/fs/nr_open", content: "1048576\n"}
+        - path: "{{ _root }}/proc/net/route"
+          content: |
+            Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+            ens3	00000000	0101A8C0	0003	0	0	0	00000000	0	0	0
         - {path: "{{ _root }}/usr/bin/docker", content: "docker\n"}
         - {path: "{{ _root }}/usr/libexec/docker/cli-plugins/docker-compose", content: "compose\n"}
       loop_control:
@@ -308,6 +314,9 @@
               - _r is search('tcp_congestion_control cubic -> bbr')
               - _r is search('tcp_tw_reuse 2 -> 1')
               - _r is search('rmem_max 212992 -> 16777216')
+              - _r is search('Kernel drop-in /etc/sysctl.d/60-freesocks-node.conf. WRITTEN .net.core.default_qdisc = fq, net.core.rmem_max = 16777216, net.core.wmem_max = 16777216, net.ipv4.tcp_congestion_control = bbr, net.ipv4.tcp_tw_reuse = 1.')
+              - _r is search('tcp_bbr is loaded at boot from /etc/modules-load.d/freesocks-node.conf .WRITTEN.')
+              - _r is search('Kernel. ens3 .the default routes. get the fq qdisc')
               - _r is search('Packages. would install expect[.]')
               - _r is search('nginx RESTARTS once, so its open sessions drop once. the role.s unit drop-in /etc/systemd/system/nginx.service.d/freesocks.conf is written')
               - _r is search('WARP egress. decided by FCP.s bootstrap answer')

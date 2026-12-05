@@ -78,11 +78,27 @@
     path: "{{ _takeover_root }}{{ item }}"
   loop:
     - "{{ node_sysctl_file }}"
+    - "{{ node_sysctl_modules_file }}"
     - "{{ remnawave_front_sysctl_file }}"
     - /etc/ufw/applications.d/freesocks-fcp
     - /etc/firewalld/services/freesocks-fcp.xml
     - "{{ fcp_firewall_nftables_file }}"
   register: _preview_files
+  become: "{{ _fcp_become | default(true) }}"
+
+# The run rewrites the drop-in unless it already holds what the kernel should
+# run; the BBR record names the interfaces an earlier run gave fq; the default
+# routes' interfaces are the ones the run gives fq (setup/sysctl.yml).
+- name: Read the role's kernel drop-in, its BBR record and the default routes
+  slurp:
+    src: "{{ _takeover_root }}{{ item }}"
+  loop:
+    - "{{ node_sysctl_file }}"
+    - "{{ node_sysctl_previous_file }}"
+    - /proc/net/route
+    - /proc/net/ipv6_route
+  register: _preview_kernel_files
+  failed_when: false
   become: "{{ _fcp_become | default(true) }}"
 
 - name: Read ufw's switch
@@ -236,6 +252,14 @@
       {{ lookup('ansible.builtin.template', 'remnanode-docker-compose.yml.j2',
                 template_vars={'remnawave_node_port': _preview_port, 'remnawave_panel_secret_key': 'masked'})
          | fcp_compose_lines }}
+    # Line for line, comments kept: a rewrite docker compose would not notice.
+    _preview_now_text: >-
+      {{ ((_preview_compose_text.content | b64decode) if (_preview_compose_text.content is defined) else '')
+         | fcp_compose_text_lines }}
+    _preview_new_text: >-
+      {{ lookup('ansible.builtin.template', 'remnanode-docker-compose.yml.j2',
+                template_vars={'remnawave_node_port': _preview_port, 'remnawave_panel_secret_key': 'masked'})
+         | fcp_compose_text_lines }}
 
 - name: Note the difference
   set_fact:
@@ -245,6 +269,8 @@
       port: "{{ _preview_port }}"
       now: "{{ _preview_now_lines }}"
       new: "{{ _preview_new_lines }}"
+      text_now: "{{ _preview_now_text }}"
+      text_new: "{{ _preview_new_text }}"
 
 - name: Forget the compose file read (it carries the node secret)
   set_fact:
@@ -306,6 +332,12 @@
           'packages': _preview_packages,
           'sysctl': dict(['rmem_max', 'wmem_max', 'tcp_congestion_control', 'default_qdisc', 'tcp_tw_reuse']
                          | zip(_preview_sysctl.results | map(attribute='content', default='') | map('b64decode') | map('trim'))),
+          'sysctl_dropin': ((_preview_kernel_files.results[0].content | b64decode)
+                            if (_preview_kernel_files.results[0].content is defined) else None),
+          'qdisc_record_devs': ((_preview_kernel_files.results[1].content | default('') | b64decode)
+                                | regex_findall('(?m)^# qdisc: ([^ ]+) *$')),
+          'default_route_devs': ((_preview_kernel_files.results[2].content | default('') | b64decode)
+                                 | fcp_default_route_devs(_preview_kernel_files.results[3].content | default('') | b64decode)),
           'files': dict(_preview_files.results | map(attribute='item') | zip(_preview_files.results | map(attribute='stat.exists'))),
           'ufw_enabled': ((_preview_ufw_conf.content | default('') | b64decode) is search('(?m)^ENABLED=yes')),
           'services': _takeover_services | default({}),
@@ -324,6 +356,7 @@
                        'bbr': node_tcp_bbr | bool, 'tw_reuse': node_tcp_tw_reuse | bool,
                        'front_tuning': remnawave_front_kernel_tuning | bool,
                        'sysctl_file': node_sysctl_file, 'front_sysctl_file': remnawave_front_sysctl_file,
+                       'modules_file': node_sysctl_modules_file,
                        'nftables_file': fcp_firewall_nftables_file,
                        'warp': freesocks_warp_egress, 'warp_package': freesocks_warp_package,
                        'secret_days': remnawave_node_secret_min_days | int},

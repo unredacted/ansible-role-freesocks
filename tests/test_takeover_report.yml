@@ -1,0 +1,184 @@
+---
+# tests/test_takeover_report.yml
+#
+# Offline test of the takeover preview's report (filter fcp_takeover_report)
+# and the compose filters behind it, for what an adopted node usually looks
+# like: its compose file the role's but for comments, BBR on in the kernel but
+# not in the role's drop-in.
+#   (a) a compose file that differs in comments only: the report says it is
+#       rewritten and the container is left running; the digest the real run
+#       compares (fcp_compose_digest) is the same, and a new secret or image
+#       changes it;
+#   (b) the same file: unchanged;
+#   (c) the kernel runs BBR, fq and tcp_tw_reuse but the drop-in only holds
+#       tcp_tw_reuse, no boot module file, no BBR record: the report names the
+#       drop-in rewrite, the module file and the default routes' interfaces;
+#   (d) everything in place: no drop-in or module file line; the interface
+#       is still named (it may have gone back to fq_codel since the record);
+#   (e) the default routes' interfaces from /proc/net/route and ipv6_route.
+#
+# Run: ansible-playbook tests/test_takeover_report.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _old_template: |
+      services:
+        remnanode:
+          image: remnawave/node:3.4.3
+          environment:
+            - NODE_PORT=2222
+            - SECRET_KEY=throwaway-test-value
+            - NFTABLES_LOGGING=false
+    _new_template: |
+      services:
+        remnanode:
+          image: remnawave/node:3.4.3
+          environment:
+            - NODE_PORT=2222
+            - SECRET_KEY=throwaway-test-value
+            # No-log posture: a comment a newer template adds.
+            - NFTABLES_LOGGING=false
+    _dropin_full: |
+      # Managed by ansible-role-freesocks
+      net.core.default_qdisc = fq
+      net.core.rmem_max = 16777216
+      net.core.wmem_max = 16777216
+      net.ipv4.tcp_congestion_control = bbr
+      net.ipv4.tcp_tw_reuse = 1
+    _dropin_tw_only: |
+      # Managed by ansible-role-freesocks
+      net.ipv4.tcp_tw_reuse = 1
+    _settings:
+      quic_buffers: true
+      quic_bytes: 16777216
+      bbr: true
+      tw_reuse: true
+      sysctl_file: /etc/sysctl.d/60-freesocks-node.conf
+      modules_file: /etc/modules-load.d/freesocks-node.conf
+      secret_days: 30
+    _live:
+      rmem_max: "16777216"
+      wmem_max: "16777216"
+      tcp_congestion_control: bbr
+      default_qdisc: fq
+      tcp_tw_reuse: "1"
+    _base:
+      name: xray1-direct-test
+      mode: privacy-reality
+      takeover: true
+      install_dir: /opt/remnanode
+      docker: {readable: true}
+      nodes:
+        - {name: remnanode, image: "remnawave/node:3.4.3", running: true, node_port: 2222,
+           working_dir: /opt/remnanode, role_layout: true}
+      settings: "{{ _settings }}"
+      sysctl: "{{ _live }}"
+  tasks:
+    # The role's filters load with the role; nothing of it runs.
+    - name: Load the role (for its filters)
+      import_role:
+        name: ansible-role-freesocks
+        tasks_from: takeover/guard.yml
+      when: false
+
+    # (a)
+    - name: (a) report a comment-only difference
+      set_fact:
+        _ra: >-
+          {{ (_base | combine({'compose': {'exists': true, 'path': '/opt/remnanode/docker-compose.yml', 'port': 2222,
+                                           'now': _old_template | fcp_compose_lines,
+                                           'new': _new_template | fcp_compose_lines,
+                                           'text_now': _old_template | fcp_compose_text_lines,
+                                           'text_new': _new_template | fcp_compose_text_lines},
+                               'sysctl_dropin': _dropin_full,
+                               'files': {'/etc/modules-load.d/freesocks-node.conf': true},
+                               'qdisc_record_devs': ['eth0'], 'default_route_devs': ['eth0']}))
+             | fcp_takeover_report | join('\n') }}
+
+    - name: (a) assert the rewrite is named and the container stays
+      assert:
+        that:
+          - _ra is search('docker-compose.yml is REWRITTEN, comments or spacing only .node port 2222.. docker compose sees no change, so the container is left running')
+          - _ra is search('[+] +[#] No-log posture')
+          - _ra is search('Container. left running')
+          - _ra is not search('Container. recreated once')
+          - _ra is not search('throwaway-test-value')
+          - (_old_template | fcp_compose_digest) == (_new_template | fcp_compose_digest)
+          - (_old_template | fcp_compose_digest) != (_old_template | replace('throwaway-test-value', 'another') | fcp_compose_digest)
+          - (_old_template | fcp_compose_digest) != (_old_template | replace('3.4.3', '3.4.6') | fcp_compose_digest)
+          - (_old_template | fcp_compose_digest) != (_old_template | replace('    - NODE_PORT', '  - NODE_PORT') | fcp_compose_digest)
+        fail_msg: "{{ _ra }}"
+        success_msg: "a comment-only difference is a rewrite that leaves the container running."
+
+    # (b)
+    - name: (b) report the same file
+      set_fact:
+        _rb: >-
+          {{ (_base | combine({'compose': {'exists': true, 'path': '/opt/remnanode/docker-compose.yml', 'port': 2222,
+                                           'now': _new_template | fcp_compose_lines,
+                                           'new': _new_template | fcp_compose_lines,
+                                           'text_now': _new_template | fcp_compose_text_lines,
+                                           'text_new': _new_template | fcp_compose_text_lines}}))
+             | fcp_takeover_report | join('\n') }}
+
+    - name: (b) assert unchanged
+      assert:
+        that:
+          - _rb is search("docker-compose.yml is the role's already. unchanged")
+          - _rb is not search('REWRITTEN, comments')
+        fail_msg: "{{ _rb }}"
+        success_msg: "the same file is unchanged."
+
+    # (c)
+    - name: (c) report BBR running but not in the drop-in
+      set_fact:
+        _rc: >-
+          {{ (_base | combine({'sysctl_dropin': _dropin_tw_only,
+                               'files': {}, 'qdisc_record_devs': [], 'default_route_devs': ['eth0']}))
+             | fcp_takeover_report | join('\n') }}
+
+    - name: (c) assert the drop-in, the module file and the interface are named
+      assert:
+        that:
+          - _rc is search('Kernel. already runs as the role sets it[.]')
+          - _rc is search('Kernel drop-in /etc/sysctl.d/60-freesocks-node.conf. REWRITTEN, so these hold after a reboot. adds net.core.default_qdisc = fq; adds net.core.rmem_max = 16777216; adds net.core.wmem_max = 16777216; adds net.ipv4.tcp_congestion_control = bbr[.]')
+          - _rc is not search('adds net.ipv4.tcp_tw_reuse')
+          - _rc is search('tcp_bbr is loaded at boot from /etc/modules-load.d/freesocks-node.conf .WRITTEN.')
+          - _rc is search('Kernel. eth0 .the default routes. get the fq qdisc if they run pfifo_fast, fq_codel or pfifo')
+        fail_msg: "{{ _rc }}"
+        success_msg: "a drop-in that misses what the kernel runs is a rewrite; the module file and interface are named."
+
+    # (d)
+    - name: (d) report everything in place
+      set_fact:
+        _rd: >-
+          {{ (_base | combine({'sysctl_dropin': _dropin_full,
+                               'files': {'/etc/modules-load.d/freesocks-node.conf': true},
+                               'qdisc_record_devs': ['eth0'], 'default_route_devs': ['eth0']}))
+             | fcp_takeover_report | join('\n') }}
+
+    - name: (d) assert nothing kernel-side is named
+      assert:
+        that:
+          - _rd is search("Kernel drop-in /etc/sysctl.d/60-freesocks-node.conf. the role's already")
+          - _rd is not search('tcp_bbr is loaded at boot')
+          - _rd is search('Kernel. eth0 .given fq by an earlier run. .the default routes. get the fq qdisc if they run')
+        fail_msg: "{{ _rd }}"
+        success_msg: "a kernel already as the role leaves it is not reported as a change."
+
+    # (e)
+    - name: (e) assert the default routes' interfaces
+      assert:
+        that:
+          - (_v4 | fcp_default_route_devs(_v6)) == ['eth0', 'eth1']
+          - ('' | fcp_default_route_devs('')) == []
+        success_msg: "the default routes' interfaces come from /proc/net."
+      vars:
+        _v4: |
+          Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+          eth0	00000000	0101A8C0	0003	0	0	0	00000000	0	0	0
+          eth0	0001A8C0	00000000	0001	0	0	0	00FFFFFF	0	0	0
+        _v6: |
+          00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003     eth1
+          00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo
