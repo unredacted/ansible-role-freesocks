@@ -1,0 +1,19 @@
+# Written by ansible-role-freesocks (remnawave_node_api_guard).
+[Unit]
+Description=FreeSocks: node API port {{ _node_api_port }} on {{ node_address_interface }} and loopback only
+Documentation=https://github.com/unredacted/ansible-role-freesocks#the-node-api-port
+DefaultDependencies=no
+# Before the node container can start (Docker starts it), and again after
+# nftables.service, whose start or restart replaces the ruleset.
+After=local-fs.target nftables.service
+Before=network-pre.target docker.service
+Wants=network-pre.target
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f {{ remnawave_node_api_guard_file }}
+
+[Install]
+WantedBy=multi-user.target nftables.service

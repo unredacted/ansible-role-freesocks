@@ -1,0 +1,24 @@
+---
+# tests/node_api_guard_bad.yml - one case of test_node_api_guard.yml (d): the
+# guard must stop on the assert, before it installs or writes anything.
+- name: "(d) {{ _bad.label }}"
+  block:
+    - include_role:
+        name: ansible-role-freesocks
+        tasks_from: setup/node_api_guard.yml
+      vars:
+        remnawave_node_api_guard: "{{ _bad.guard }}"
+        node_address_interface: "{{ _bad.iface }}"
+        _node_api_port: "{{ _bad.port }}"
+    - set_fact:
+        _d_msg: ""
+  rescue:
+    - set_fact:
+        _d_msg: "{{ ansible_failed_result.msg }}"
+
+- name: "Assert (d) {{ _bad.label }}"
+  assert:
+    that:
+      - _node_api_guard_on | bool
+      - "'The node API guard needs the interface the panel dials' in _d_msg"
+    success_msg: "(d) {{ _bad.label }}: taken as on, and stopped before writing anything."

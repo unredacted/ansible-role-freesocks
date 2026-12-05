@@ -93,6 +93,25 @@ fcp_firewall_firewalld_zone: ""          # empty = the default zone
 fcp_firewall_nftables_table: "inet filter"
 fcp_firewall_nftables_file: "/etc/nftables.d/freesocks-fcp.nft"
 
+# --- the node API port (the panel's) --------------------------------------------
+# The node binds its API (FCP's node port, 2222 by default) on every address:
+# Remnawave has no listen-address setting. The API asks for the panel's client
+# certificate, but a TLS server on 2222 that asks for one is a recognisable
+# mark of a proxy node to anyone scanning. When the panel reaches the node over
+# an interface (node_address_interface, e.g. tailscale0), the role keeps a
+# small nftables table of its own (inet freesocks_node_api, loaded at boot by
+# freesocks-node-api-guard.service, before Docker) that drops the node API port
+# on every other interface; loopback stays open. A drop in its own table holds
+# whatever your firewall accepts, so it works with every fcp_firewall_backend.
+#   auto  on when node_address_interface is set, off otherwise (a panel that
+#         dials the node's public address needs the port open)
+#   on    always; needs node_address_interface
+#   off   no guard: an earlier run's table, file and unit are removed
+remnawave_node_api_guard: auto
+remnawave_node_api_guard_file: /etc/freesocks/node-api-guard.nft
+remnawave_node_api_guard_unit: freesocks-node-api-guard.service
+remnawave_node_api_guard_unit_dir: /etc/systemd/system
+
 # --- the node ------------------------------------------------------------------
 # The connection MODE this node serves: one of the modes the backend was set up
 # for in FCP (Admin -> Servers), e.g. privacy-reality (REALITY, members connect
