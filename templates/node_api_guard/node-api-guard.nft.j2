@@ -1,0 +1,16 @@
+#!/usr/sbin/nft -f
+# Written by ansible-role-freesocks (remnawave_node_api_guard). Do not edit:
+# the next run rewrites it.
+#
+# The node API (TCP {{ _node_api_port }}) answers only on loopback and on
+# {{ node_address_interface }}, where the panel dials it. Its own table, so a
+# reload of your ruleset never needs to know about it; the first two lines
+# replace the table in one transaction.
+table inet freesocks_node_api
+delete table inet freesocks_node_api
+table inet freesocks_node_api {
+	chain input {
+		type filter hook input priority filter - 20; policy accept;
+		tcp dport {{ _node_api_port }} iifname != { "lo", "{{ node_address_interface }}" } counter drop comment "node API: {{ node_address_interface }} only"
+	}
+}

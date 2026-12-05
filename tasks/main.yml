@@ -184,6 +184,13 @@
         - _fcp_bootstrap.ingress is mapping
         - remnawave_front_server == 'nginx'
 
+    # Before the node starts: Docker brings the node API up on every address,
+    # and the guard keeps it to the interface the panel dials.
+    - name: Keep the node API port to the management interface
+      include_tasks: setup/node_api_guard.yml
+      vars:
+        _node_api_port: "{{ _fcp_bootstrap.nodePort | int }}"
+
     - name: Start the node
       include_tasks: setup/remnawave.yml
 

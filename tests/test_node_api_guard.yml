@@ -1,0 +1,179 @@
+---
+# tests/test_node_api_guard.yml
+#
+# Offline test of tasks/setup/node_api_guard.yml and its templates:
+#   (a) the ruleset drops the node API port on every interface but loopback
+#       and the management interface, in a table of its own that it replaces
+#       in one transaction, for the default port and for another one;
+#   (b) the unit loads it before Docker and again after nftables.service;
+#   (c) a value other than auto/on/off stops the run;
+#   (d) `on` without node_address_interface, `on` with loopback as the
+#       interface and a port out of range stop the run before anything is
+#       written, and `auto` with an interface is taken as on;
+#   (e) `auto` without an interface takes an earlier run's ruleset away and
+#       leaves nothing behind.
+# Runs `nft -c` on the rendered ruleset when nft and passwordless sudo are
+# there (CI).
+#
+# Run: ansible-playbook tests/test_node_api_guard.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _dir: "{{ playbook_dir }}/.node_api_guard"
+    _fcp_become: false
+    operation_mode: deploy
+    _defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
+    remnawave_node_api_guard_unit: "{{ _defaults.remnawave_node_api_guard_unit }}"
+    remnawave_node_api_guard_file: "{{ _dir }}/node-api-guard.nft"
+    remnawave_node_api_guard_unit_dir: "{{ _dir }}/systemd"
+  tasks:
+    - name: Assert the defaults
+      assert:
+        that:
+          - _defaults.remnawave_node_api_guard == 'auto'
+          - _defaults.remnawave_node_api_guard_file == '/etc/freesocks/node-api-guard.nft'
+          - _defaults.remnawave_node_api_guard_unit_dir == '/etc/systemd/system'
+        success_msg: "Defaults: auto, the ruleset under /etc/freesocks, the unit in /etc/systemd/system."
+
+    - block:
+        - name: Start from an empty scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: "{{ item }}"
+          loop: [absent, directory]
+
+        # (a)
+        - name: Render the ruleset for the default port on tailscale0
+          template:
+            src: "{{ playbook_dir }}/../templates/node_api_guard/node-api-guard.nft.j2"
+            dest: "{{ _dir }}/a.nft"
+          vars:
+            _node_api_port: 2222
+            node_address_interface: tailscale0
+
+        - name: Render the ruleset for another port and interface
+          template:
+            src: "{{ playbook_dir }}/../templates/node_api_guard/node-api-guard.nft.j2"
+            dest: "{{ _dir }}/a2.nft"
+          vars:
+            _node_api_port: 2223
+            node_address_interface: wg0
+
+        - name: Assert (a) the ruleset
+          assert:
+            that:
+              - "'table inet freesocks_node_api\\ndelete table inet freesocks_node_api\\ntable inet freesocks_node_api {' in _a"
+              - "'type filter hook input priority filter - 20; policy accept;' in _a"
+              - "'tcp dport 2222 iifname != { \"lo\", \"tailscale0\" } counter drop' in _a"
+              - "_a is not search('policy drop')"
+              - "'tcp dport 2223 iifname != { \"lo\", \"wg0\" } counter drop' in _a2"
+              - "'2222' not in _a2"
+            success_msg: "(a) The node API port is dropped everywhere but lo and the management interface, in the role's own table."
+          vars:
+            _a: "{{ lookup('file', _dir ~ '/a.nft') }}"
+            _a2: "{{ lookup('file', _dir ~ '/a2.nft') }}"
+
+        - name: Look for nft and passwordless sudo
+          shell: command -v nft && sudo -n true
+          register: _nft_here
+          changed_when: false
+          failed_when: false
+
+        - name: Check the ruleset with nft -c
+          command: sudo -n nft -c -f {{ _dir }}/a.nft
+          changed_when: false
+          when: _nft_here.rc == 0
+
+        # (b)
+        - name: Render the unit
+          template:
+            src: "{{ playbook_dir }}/../templates/node_api_guard/freesocks-node-api-guard.service.j2"
+            dest: "{{ _dir }}/unit.service"
+          vars:
+            _node_api_port: 2222
+            node_address_interface: tailscale0
+            remnawave_node_api_guard_file: /etc/freesocks/node-api-guard.nft
+
+        - name: Assert (b) the unit
+          assert:
+            that:
+              - "'ExecStart=/usr/sbin/nft -f /etc/freesocks/node-api-guard.nft' in _u"
+              - "'Type=oneshot' in _u and 'RemainAfterExit=yes' in _u"
+              - "'Before=network-pre.target docker.service' in _u"
+              - "'After=local-fs.target nftables.service' in _u"
+              - "'PartOf=nftables.service' in _u"
+              - "'WantedBy=multi-user.target nftables.service' in _u"
+              - "'ExecStop' not in _u"
+            success_msg: "(b) The unit loads the ruleset before Docker and again after nftables.service, and never takes it down on stop."
+          vars:
+            _u: "{{ lookup('file', _dir ~ '/unit.service') }}"
+
+        # (c)
+        - name: (c) run with an unknown value
+          block:
+            - include_role:
+                name: ansible-role-freesocks
+                tasks_from: setup/node_api_guard.yml
+              vars:
+                remnawave_node_api_guard: maybe
+                node_address_interface: tailscale0
+            - set_fact:
+                _c_msg: ""
+          rescue:
+            - set_fact:
+                _c_msg: "{{ ansible_failed_result.msg }}"
+
+        - name: Assert (c)
+          assert:
+            that:
+              - "'must be auto, on or off' in _c_msg"
+            success_msg: "(c) An unknown value stops the run."
+
+        # (d)
+        - name: (d) run the guard with a bad interface or port
+          include_tasks: node_api_guard_bad.yml
+          loop:
+            - {label: "on without an interface", guard: 'on', iface: '', port: 2222}
+            - {label: "on with loopback", guard: 'on', iface: 'lo', port: 2222}
+            - {label: "auto with an interface, port 0", guard: 'auto', iface: 'tailscale0', port: 0}
+            - {label: "on, port 70000", guard: 'on', iface: 'tailscale0', port: 70000}
+          loop_control:
+            loop_var: _bad
+
+        - name: Assert (d) nothing was written
+          stat:
+            path: "{{ remnawave_node_api_guard_file }}"
+          register: _d_file
+          failed_when: _d_file.stat.exists
+
+        # (e)
+        - name: Leave an earlier run's ruleset behind
+          copy:
+            dest: "{{ remnawave_node_api_guard_file }}"
+            content: "# an earlier run's ruleset\n"
+
+        - name: (e) run with auto and no interface
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/node_api_guard.yml
+          vars:
+            remnawave_node_api_guard: auto
+            node_address_interface: ""
+
+        - name: Look for what is left
+          stat:
+            path: "{{ remnawave_node_api_guard_file }}"
+          register: _e_file
+
+        - name: Assert (e)
+          assert:
+            that:
+              - not (_node_api_guard_on | bool)
+              - not _e_file.stat.exists
+            success_msg: "(e) Without an interface the guard is off and an earlier run's ruleset is removed."
+      always:
+        - name: Clean up
+          file:
+            path: "{{ _dir }}"
+            state: absent

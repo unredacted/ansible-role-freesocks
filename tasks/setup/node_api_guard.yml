@@ -1,0 +1,177 @@
+---
+# tasks/setup/node_api_guard.yml - keep the node API port to the management
+# interface (remnawave_node_api_guard; defaults/main.yml says why).
+#
+# On: an nftables table of the role's own (inet freesocks_node_api) drops TCP
+# to the node API port on every interface but loopback and
+# node_address_interface, loaded from remnawave_node_api_guard_file now and at
+# every boot by remnawave_node_api_guard_unit (before Docker starts the node).
+# Off: an earlier run's table, file and unit are removed.
+#
+# Needs: _node_api_port (FCP's node port) when the guard is on. `wipe` runs it
+# with remnawave_node_api_guard: off.
+
+- name: Validate remnawave_node_api_guard
+  assert:
+    that:
+      - remnawave_node_api_guard | string in ['auto', 'on', 'off']
+    fail_msg: >-
+      remnawave_node_api_guard must be auto, on or off (got
+      '{{ remnawave_node_api_guard }}')
+    quiet: true
+
+- name: Settle whether the node API is kept to the management interface
+  set_fact:
+    _node_api_guard_on: >-
+      {{ remnawave_node_api_guard | string == 'on'
+         or (remnawave_node_api_guard | string == 'auto'
+             and node_address_interface | default('') | length > 0) }}
+
+- name: Keep the node API port to the management interface
+  when: _node_api_guard_on | bool
+  block:
+    - name: Validate the management interface and the node API port
+      assert:
+        that:
+          - node_address_interface | default('') | length > 0
+          - node_address_interface is match('^[A-Za-z0-9_.:-]{1,15}$')
+          - node_address_interface != 'lo'
+          - (_node_api_port | string) is match('^[0-9]+$')
+          - _node_api_port | int >= 1
+          - _node_api_port | int <= 65535
+        fail_msg: >-
+          The node API guard needs the interface the panel dials
+          (node_address_interface, an interface name such as tailscale0; got
+          '{{ node_address_interface | default('') }}') and a TCP port (got
+          '{{ _node_api_port | default('') }}'). Set node_address_interface,
+          or remnawave_node_api_guard: off if the panel reaches this node over
+          its public address.
+        quiet: true
+
+    - name: Install nftables (the nft command)
+      apt:
+        name: nftables
+        state: present
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Ensure the guard's directory
+      file:
+        path: "{{ remnawave_node_api_guard_file | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Write the node API guard ruleset
+      template:
+        src: node_api_guard/node-api-guard.nft.j2
+        dest: "{{ remnawave_node_api_guard_file }}"
+        owner: root
+        group: root
+        mode: '0644'
+        validate: "nft -c -f %s"
+      become: "{{ _fcp_become | default(true) }}"
+      register: _node_api_guard_file
+
+    - name: Write the node API guard unit
+      template:
+        src: node_api_guard/freesocks-node-api-guard.service.j2
+        dest: "{{ remnawave_node_api_guard_unit_dir }}/{{ remnawave_node_api_guard_unit }}"
+        owner: root
+        group: root
+        mode: '0644'
+      become: "{{ _fcp_become | default(true) }}"
+      register: _node_api_guard_unit
+
+    # Restarted on a change so the live table matches the file at once; a
+    # restart of a oneshot unit runs `nft -f` again (the file replaces the
+    # table in one transaction, so the port is never left open).
+    - name: Load the guard now and at every boot
+      systemd:
+        name: "{{ remnawave_node_api_guard_unit }}"
+        daemon_reload: "{{ _node_api_guard_unit is changed }}"
+        enabled: true
+        state: "{{ 'restarted' if (_node_api_guard_file is changed or _node_api_guard_unit is changed) else 'started' }}"
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Read the live guard
+      command: nft list table inet freesocks_node_api
+      register: _node_api_guard_live
+      changed_when: false
+      check_mode: false
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Check the live guard
+      assert:
+        that:
+          - ("tcp dport " ~ _node_api_port) in _node_api_guard_live.stdout
+          - ('"' ~ node_address_interface ~ '"') in _node_api_guard_live.stdout
+          - "'drop' in _node_api_guard_live.stdout"
+        fail_msg: >-
+          The live table inet freesocks_node_api does not hold the node API
+          rule for port {{ _node_api_port }} on {{ node_address_interface }}:
+          {{ _node_api_guard_live.stdout }}
+        quiet: true
+
+    - name: Say where the node API answers
+      debug:
+        msg: >-
+          The node API (TCP {{ _node_api_port }}) answers only on loopback and
+          {{ node_address_interface }}; every other interface drops it.
+
+- name: Take an earlier run's node API guard down
+  when: not (_node_api_guard_on | bool)
+  block:
+    - name: Look for the guard unit
+      stat:
+        path: "{{ remnawave_node_api_guard_unit_dir }}/{{ remnawave_node_api_guard_unit }}"
+      register: _node_api_guard_unit_stat
+
+    - name: Stop and disable the guard unit
+      systemd:
+        name: "{{ remnawave_node_api_guard_unit }}"
+        state: stopped
+        enabled: false
+      become: "{{ _fcp_become | default(true) }}"
+      when: _node_api_guard_unit_stat.stat.exists
+
+    - name: Remove the guard's unit and ruleset
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ remnawave_node_api_guard_unit_dir }}/{{ remnawave_node_api_guard_unit }}"
+        - "{{ remnawave_node_api_guard_file }}"
+      become: "{{ _fcp_become | default(true) }}"
+      register: _node_api_guard_removed
+
+    - name: Reload systemd after removing the guard unit
+      systemd:
+        daemon_reload: true
+      become: "{{ _fcp_become | default(true) }}"
+      when: _node_api_guard_unit_stat.stat.exists
+
+    - name: Delete the live guard table
+      shell: |
+        set -e
+        command -v nft >/dev/null 2>&1 || exit 0
+        if nft list table inet freesocks_node_api >/dev/null 2>&1; then
+          nft delete table inet freesocks_node_api
+          echo deleted
+        fi
+      args:
+        executable: /bin/bash
+      register: _node_api_guard_deleted
+      changed_when: "'deleted' in _node_api_guard_deleted.stdout"
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Note that the node API answers on every address
+      debug:
+        msg: >-
+          The node API answers on every address of this machine:
+          {{ 'remnawave_node_api_guard is off'
+             if remnawave_node_api_guard | string == 'off'
+             else 'no node_address_interface is set, so the panel is taken to dial the public address' }}.
+          It still asks for the panel's client certificate.
+      when: operation_mode != 'wipe'

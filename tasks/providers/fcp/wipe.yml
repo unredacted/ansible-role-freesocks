@@ -225,6 +225,24 @@
           ({{ ansible_failed_result.msg | default('unknown') }}); they only let
           traffic in to a node that no longer runs. Remove them by hand if you wish.
 
+# The node no longer listens, so its API guard goes too. Like the firewall
+# rules above, a failure here never keeps the node from retiring.
+- name: Take the node API guard down
+  block:
+    - name: Remove the guard's table, file and unit
+      include_tasks: setup/node_api_guard.yml
+      vars:
+        remnawave_node_api_guard: 'off'
+  rescue:
+    - name: Note the node API guard left behind
+      debug:
+        msg: >-
+          The node API guard could not be taken down
+          ({{ ansible_failed_result.msg | default('unknown') }}). It only drops
+          a port nothing listens on any more. Remove it by hand if you wish:
+          systemctl disable --now {{ remnawave_node_api_guard_unit }};
+          nft delete table inet freesocks_node_api.
+
 - name: Tell FCP the machine is wiped
   uri:
     url: "{{ _fcp_node_url }}/wiped"
