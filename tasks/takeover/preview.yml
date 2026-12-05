@@ -212,8 +212,10 @@
     _preview_nginx_dropin_new: >-
       {{ lookup('ansible.builtin.template', 'nginx/nginx-service-override.conf.j2',
                 template_vars={'nginx_worker_rlimit_nofile':
-                  [(_preview_nginx_conns | int) + 4096,
-                   (_preview_nginx_unit.results[0].content | default('') | b64decode | trim) or 1048576] | map('int') | min}) }}
+                  (_preview_nginx_conns
+                   | nginx_limits((_preview_nginx_unit.results[0].content | default('') | b64decode | trim) or 1048576,
+                                  (_preview_nginx_unit.results[1].content | b64decode)
+                                  if (_preview_nginx_unit.results[1].content is defined) else '')).nofile}) }}
   when: _takeover_front_running == 'nginx'
 
 # --- the compose file ------------------------------------------------------------------
