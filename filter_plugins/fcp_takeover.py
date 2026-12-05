@@ -181,6 +181,10 @@ def fcp_takeover_problems(f):
                    "-e node_name=<the node's name in FCP> (the adopted node's name, never a new one)." % where)
     if not enrolled and not f.get("given_mode"):
         out.append("Pass -e node_mode=<the adopted node's mode in FCP> for the takeover.")
+    if not enrolled and not f.get("machine_name"):
+        out.append("node_machine_name is empty: FCP takes a node over only from the machine name the admin "
+                   "entered when handing it over. Pass -e node_machine_name=<that name> (the node page's "
+                   "command carries it).")
     running = [n for n in nodes if n.get("running")]
     if len(running) > 1:
         out.append("More than one node container runs here (%s): stop the ones that are not the adopted "
@@ -224,6 +228,12 @@ def fcp_takeover_problems(f):
                 # What FCP compares the enrollment against, character for
                 # character (its takeoverMismatch); a null publicV4 is not compared.
                 obs = f.get("observed") or {}
+                theirs = str(t.get("machineName") or "")
+                if (t.get("state") == "awaiting_role" and theirs and f.get("machine_name")
+                        and theirs.lower() != str(f["machine_name"]).lower()):
+                    out.append("FCP takes the node over only from the machine named %s, and this run would "
+                               "send %s (servers.takeover_mismatch): set node_machine_name=%s."
+                               % (theirs, f["machine_name"], theirs))
                 if t.get("state") == "awaiting_role" and obs:
                     for key, ours, var in (("managementAddress", obs.get("management"), "node_management_address"),
                                            ("publicV4", obs.get("public_v4"), "node_public_address")):

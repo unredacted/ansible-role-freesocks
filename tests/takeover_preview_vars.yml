@@ -17,6 +17,7 @@ fcp_remnawave_panel_slug: "panel-p"
 fcp_firewall_backend: auto
 node_name: amber-tide-reef
 node_mode: freedom-ws
+node_machine_name: machine-p.example.org
 node_public_address: "203.0.113.20"
 node_management_address: "100.64.0.9"
 remnawave_front_server: nginx
@@ -44,4 +45,5 @@ _adopted:
   publicV4: "203.0.113.20"
   managementAddress: "100.64.0.9"
   port: 2223
+  machineName: machine-p.example.org
   originHostname: amber.origin.example

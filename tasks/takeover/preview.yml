@@ -261,6 +261,7 @@
           'role_machine': _takeover_role_machine | bool,
           'given_name': _takeover_given_name,
           'given_mode': _takeover_given_mode,
+          'machine_name': node_machine_name | default('') | trim,
           'persisted': _takeover_persisted,
           'docker': _takeover_docker,
           'nodes': _takeover_nodes,

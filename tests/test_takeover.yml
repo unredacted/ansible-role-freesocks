@@ -17,6 +17,9 @@
 #   (e) handed over, but the run would report another management address than
 #       the one FCP's view names: stopped before any write, naming it; (e2) the
 #       enrollment itself refused (servers.takeover_mismatch) in FCP's words;
+#       (e3) no node_machine_name: stopped before any write; (e4) another
+#       machine name than the one the admin entered: FCP refuses it (the
+#       name is compared case-insensitively, so (f) sends it lowercased);
 #   (f) handed over, the same machine: enrolled under the adopted name, the
 #       panel node's current port (2223) and the node's own secret kept, the
 #       old container stopped and removed ONCE, its compose file set aside, the
@@ -70,6 +73,7 @@
       publicV4: "203.0.113.20"
       managementAddress: "100.64.0.9"
       port: 2223
+      machineName: Machine-T.example.org
       originHostname: amber.origin.example
   environment:
     DOCKER_HOST: "tcp://127.0.0.1:8832"
@@ -409,6 +413,49 @@
               - _st.json.nodes['panel-t/amber-tide-reef'].takeover.state == 'awaiting_role'
               - _st.json.secrets_served == 0
             success_msg: "another machine: FCP refused it (servers.takeover_mismatch), and said why."
+
+        # (e3) no machine name: FCP compares the one the admin entered
+        - name: (e3) the inventory sends no machine name (the right address again)
+          set_fact:
+            node_machine_name: ""
+            node_management_address: "100.64.0.9"
+
+        - name: (e3) run
+          include_tasks: takeover_run.yml
+
+        - name: (e3) assert it asked for the machine name
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('node_machine_name is empty')
+            success_msg: "no machine name: stopped before any write, asking for it."
+
+        # (e4) another machine name: FCP refuses the enrollment (its role view does not carry the name)
+        - name: (e4) the inventory sends another machine name
+          set_fact:
+            node_machine_name: "other-machine.example.org"
+
+        - name: (e4) run
+          include_tasks: takeover_run.yml
+
+        - name: (e4) read FCP
+          uri:
+            url: "{{ _mock }}/__state"
+          register: _st
+
+        - name: (e4) assert FCP refused it, naming node_machine_name
+          assert:
+            that:
+              - _run_failed
+              - (_run_msg | string) is search('servers.takeover_mismatch')
+              - (_run_msg | string) is search('node_machine_name')
+              - _st.json.nodes['panel-t/amber-tide-reef'].takeover.state == 'awaiting_role'
+              - _st.json.secrets_served == 0
+            success_msg: "another machine name: FCP refused it (servers.takeover_mismatch)."
+
+        - name: (e4) the machine name FCP has (case aside)
+          set_fact:
+            node_machine_name: "machine-t.example.org"
 
         # (f) the same machine
         - name: (f) the same machine
