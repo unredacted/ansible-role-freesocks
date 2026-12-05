@@ -38,8 +38,8 @@
 # After the pull, so the node is down only between the two: a node an earlier
 # setup runs (a takeover) is stopped and removed when it is not the role's
 # compose project, its compose file set aside, so two nodes never bind the
-# node port; one in the role's project is recreated by the next task when its
-# file changed.
+# node port; one in the role's project is recreated by the next task when what
+# docker compose reads from its file changed (remnanode_compose.yml).
 - name: Make way for the role's node container (takeover)
   include_tasks: setup/takeover_migrate.yml
   when: _takeover | default(false) | bool
@@ -49,7 +49,7 @@
     project_src: "{{ remnawave_node_install_dir }}"
     state: present
     recreate: >-
-      {{ 'always' if (compose_template.changed or (force_reinstall_remnawave | bool)
+      {{ 'always' if ((_remnanode_compose_recreate | bool) or (force_reinstall_remnawave | bool)
                       or (operation_mode == 'update'))
          else 'auto' }}
   become: yes

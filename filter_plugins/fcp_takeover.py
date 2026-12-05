@@ -21,8 +21,22 @@
       line that names SECRET_KEY cut after the name and every long base64 run
       masked, so two files compare (whatever their indentation or YAML form)
       and a report never carries the secret.
+  fcp_compose_text_lines(text)
+      The same file line for line as written (comments, blank lines and
+      indentation kept, trailing spaces marked), masked the same way: what a
+      rewrite of the file changes even when docker compose sees no change.
+  fcp_compose_digest(text)
+      A SHA-256 of what docker compose reads from the file: its lines with
+      trailing spaces, blank lines and whole-line comments dropped,
+      indentation and the secret KEPT. Two files with the same digest differ
+      only in comments or spacing, so the container need not be recreated;
+      a new secret changes it. Holds the secret while it runs: use it no_log.
+  fcp_default_route_devs(ipv4_routes, ipv6_routes)
+      The interfaces of the default routes, from /proc/net/route and
+      /proc/net/ipv6_route (what setup/sysctl.yml asks `ip route` for).
 """
 
+import hashlib
 import os
 import re
 
@@ -327,7 +341,7 @@ def fcp_takeover_report(r):
     # --- the node container
     nodes = r.get("nodes") or []
     for n in nodes:
-        what = ("left to the role's compose, recreated once if its file changes" if n.get("role_layout")
+        what = ("left to the role's compose, recreated once only if what docker compose reads from its file changes" if n.get("role_layout")
                 else "STOPPED AND REMOVED for the role's container (not the role's compose project)")
         add("Node container %s: %s, %s, port %s, from %s: %s." % (
             n["name"], n["image"], "running" if n.get("running") else "stopped", n.get("node_port"),
@@ -344,7 +358,15 @@ def fcp_takeover_report(r):
         add("Compose: %s is written (no compose file the node runs from could be read), node port %s, "
             "image %s." % (target, c.get("port"), r.get("image")))
     elif not c.get("removed") and not c.get("added"):
-        add("Compose: %s is the role's already: unchanged (node port %s)." % (target, c.get("port")))
+        text_now, text_new = c.get("text_now") or [], c.get("text_new") or []
+        if text_now == text_new:
+            add("Compose: %s is the role's already: unchanged (node port %s)." % (target, c.get("port")))
+        else:
+            add("Compose: %s is REWRITTEN, comments or spacing only (node port %s): docker compose sees no "
+                "change, so the container is left running. Lines that change (secret masked):" % (
+                    target, c.get("port")))
+            lines.extend("  - " + x for x in text_now if x not in text_new)
+            lines.extend("  + " + x for x in text_new if x not in text_now)
     else:
         add("Compose: %s is written%s, node port %s; lines that change (secret masked):" % (
             target, " (now %s)" % c.get("path") if c.get("path") != target else "", c.get("port")))
@@ -355,7 +377,8 @@ def fcp_takeover_report(r):
             "has %s+ days left; otherwise FCP's (decided during the run)." % st.get("secret_days", 30))
         changes = bool(c.get("removed") or c.get("added")) or any(not n.get("role_layout") for n in nodes)
         add("Container: %s." % ("recreated once (open sessions drop once)" if changes
-                                else "left running (nothing in its configuration changes)"))
+                                else "left running (nothing in its configuration changes), unless the run "
+                                     "replaces the node secret (above), which recreates it once"))
 
     # --- firewall
     backend = r.get("firewall_backend") or "auto"
@@ -426,9 +449,41 @@ def fcp_takeover_report(r):
             k.append("default_qdisc %s -> fq (and fq on the default routes' interfaces)" % (sy.get("default_qdisc") or "?"))
     if st.get("tw_reuse") and sy.get("tcp_tw_reuse") != "1":
         k.append("tcp_tw_reuse %s -> 1" % (sy.get("tcp_tw_reuse") or "?"))
-    add("Kernel: %s; drop-in %s %s." % ("; ".join(k) if k else "already as the role sets it",
-                                        st.get("sysctl_file"),
-                                        "exists" if files.get(st.get("sysctl_file")) else "is WRITTEN"))
+    add("Kernel: %s." % ("; ".join(k) if k else "already runs as the role sets it"))
+    # The drop-in the run writes: the same settings, so the kernel keeps them
+    # at the next boot (setup/sysctl.yml "Work out the settings").
+    want = {}
+    if st.get("quic_buffers"):
+        for key in ("rmem_max", "wmem_max"):
+            now = sy.get(key) or ""
+            want["net.core." + key] = str(max(int(now) if now.isdigit() else 0, int(st.get("quic_bytes") or 0)))
+    if st.get("bbr"):
+        want.update({"net.core.default_qdisc": "fq", "net.ipv4.tcp_congestion_control": "bbr"})
+    if st.get("tw_reuse"):
+        want["net.ipv4.tcp_tw_reuse"] = "1"
+    dropin = r.get("sysctl_dropin")
+    has = dict(re.findall(r"(?m)^(net[.][a-z0-9_.]+) = (\S+) *$", dropin or ""))
+    if not want:
+        add("Kernel drop-in %s: %s." % (st.get("sysctl_file"), "REMOVED (nothing to set)" if dropin is not None
+                                        else "none, and none is written"))
+    elif dropin is None:
+        add("Kernel drop-in %s: WRITTEN (%s), so these hold after a reboot." % (
+            st.get("sysctl_file"), ", ".join("%s = %s" % kv for kv in sorted(want.items()))))
+    elif has != want:
+        add("Kernel drop-in %s: REWRITTEN, so these hold after a reboot: %s." % (st.get("sysctl_file"), "; ".join(
+            ["adds %s = %s" % (key, v) for key, v in sorted(want.items()) if has.get(key) != v]
+            + ["drops %s" % key for key in sorted(has) if key not in want])))
+    else:
+        add("Kernel drop-in %s: the role's already." % st.get("sysctl_file"))
+    if st.get("bbr"):
+        if not files.get(st.get("modules_file")):
+            add("Kernel: tcp_bbr is loaded at boot from %s (WRITTEN)." % st.get("modules_file"))
+        given = set(r.get("qdisc_record_devs") or [])
+        devs = [d for d in (r.get("default_route_devs") or []) if d not in given]
+        if devs:
+            add("Kernel: %s (the default routes) get the fq qdisc if they run pfifo_fast, fq_codel or pfifo "
+                "(a preview cannot read a qdisc): its queued packets drop once, connections stay up." % (
+                    ", ".join(devs)))
 
     # --- packages
     missing = [p for p in BASE_PACKAGES if p not in packages]
@@ -464,6 +519,33 @@ def fcp_takeover_report(r):
     return lines
 
 
+def fcp_compose_text_lines(text):
+    out = []
+    for line in str(text or "").splitlines():
+        masked = _LONG_TOKEN.sub("<masked>", _SECRET.sub("SECRET_KEY=<node secret>", line.rstrip()))
+        out.append(masked + (" <trailing spaces>" if line != line.rstrip() else ""))
+    return out
+
+
+def fcp_compose_digest(text):
+    kept = [line.rstrip() for line in str(text or "").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()
+
+
+def fcp_default_route_devs(ipv4_routes, ipv6_routes):
+    devs = []
+    for line in str(ipv4_routes or "").splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 8 and f[1] == "00000000" and f[7] == "00000000":
+            devs.append(f[0])
+    for line in str(ipv6_routes or "").splitlines():
+        f = line.split()
+        if len(f) >= 10 and f[0] == "0" * 32 and f[1] == "00" and f[-1] != "lo":
+            devs.append(f[-1])
+    return sorted(set(devs))
+
+
 class FilterModule(object):
     def filters(self):
         return {
@@ -471,6 +553,9 @@ class FilterModule(object):
             "fcp_takeover_secret": fcp_takeover_secret,
             "fcp_front_hostname": fcp_front_hostname,
             "fcp_compose_lines": fcp_compose_lines,
+            "fcp_compose_text_lines": fcp_compose_text_lines,
+            "fcp_compose_digest": fcp_compose_digest,
+            "fcp_default_route_devs": fcp_default_route_devs,
             "fcp_takeover_problems": fcp_takeover_problems,
             "fcp_takeover_report": fcp_takeover_report,
         }
