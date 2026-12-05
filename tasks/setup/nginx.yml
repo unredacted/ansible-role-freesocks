@@ -96,10 +96,26 @@
   set_fact:
     nginx_worker_connections: "{{ [16384, ((_total | int) * 1.25 / (_workers | int)) | round(0, 'ceil') | int] | max }}"
 
+# The limit the role's drop-in holds now: kept while it is just above what the
+# sizing asks (filter_plugins/nginx_limits.py), since RAM as the kernel reports
+# it moves by a few MB between boots and a new limit RESTARTS nginx.
+- name: Read the role's nginx unit drop-in
+  slurp:
+    src: /etc/systemd/system/nginx.service.d/freesocks.conf
+  register: _nginx_dropin_now
+  failed_when: false
+  become: yes
+
 - name: Size the file limits and the listen queue
   set_fact:
-    nginx_worker_rlimit_nofile: "{{ [(nginx_worker_connections | int) + 4096, _nr_open.stdout | int] | min }}"
+    nginx_worker_connections: "{{ _nginx_limits.connections }}"
+    nginx_worker_rlimit_nofile: "{{ _nginx_limits.nofile }}"
     nginx_backlog: "{{ remnawave_nginx_backlog | int }}"
+  vars:
+    _nginx_limits: >-
+      {{ nginx_worker_connections
+         | nginx_limits(_nr_open.stdout,
+                        (_nginx_dropin_now.content | b64decode) if (_nginx_dropin_now.content is defined) else '') }}
 
 - name: Assert the loopback source count is usable
   assert:

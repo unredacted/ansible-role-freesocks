@@ -1,0 +1,86 @@
+---
+# tests/test_nginx_limits.yml
+#
+# Offline test of nginx's sizing (filter_plugins/nginx_limits.py). Its file
+# limit lives in the role's unit drop-in, whose change restarts nginx and drops
+# every open session, and RAM as the kernel reports it moves by a few MB from
+# boot to boot (prod fronts: 32079 then 32078 MB, so 44195 then 44194).
+#   (a) a limit the drop-in holds just above the sizing is kept, and the
+#       connections follow it (nginx.conf stays the same too);
+#   (b) no drop-in, or one the role did not write: the sizing;
+#   (c) more RAM raises it; a real drop (beyond 2%) lowers it; one below the
+#       sizing is raised;
+#   (d) the kernel's cap: never above fs.nr_open, and a capped limit is not
+#       kept by the tolerance;
+#   (e) structural: setup/nginx.yml reads the drop-in BEFORE it sizes and
+#       sizes through the filter, and the takeover preview renders the
+#       drop-in through the same filter.
+#
+# Run: ansible-playbook tests/test_nginx_limits.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _dropin: |
+      [Service]
+      Environment="CONFFILE=/etc/nginx/freesocks/nginx.conf"
+      LimitNOFILE=44195
+    _big: 1073741816
+  tasks:
+    # The role's filters load with the role; nothing of it runs.
+    - name: Load the role (for its filters)
+      import_role:
+        name: ansible-role-freesocks
+        tasks_from: takeover/guard.yml
+      when: false
+
+    - name: (a)-(d) assert the sizing
+      assert:
+        that:
+          # (a)
+          - >-
+            (40098 | nginx_limits(_big, _dropin)) == {'connections': 40099, 'nofile': 44195}
+          - >-
+            (40099 | nginx_limits(_big, _dropin)) == {'connections': 40099, 'nofile': 44195}
+          # (b)
+          - >-
+            (40098 | nginx_limits(_big, '')) == {'connections': 40098, 'nofile': 44194}
+          - >-
+            (40098 | nginx_limits(_big, _infinity)) == {'connections': 40098, 'nofile': 44194}
+          # (c)
+          - >-
+            (50000 | nginx_limits(_big, _dropin)) == {'connections': 50000, 'nofile': 54096}
+          - >-
+            (30000 | nginx_limits(_big, _dropin)) == {'connections': 30000, 'nofile': 34096}
+          - >-
+            (40100 | nginx_limits(_big, _dropin)) == {'connections': 40100, 'nofile': 44196}
+          # (d)
+          - >-
+            (40098 | nginx_limits(44000, _dropin)) == {'connections': 40098, 'nofile': 44000}
+          - >-
+            (40098 | nginx_limits(44100, _dropin)) == {'connections': 40098, 'nofile': 44100}
+        success_msg: "a limit just above the sizing is kept; more, less and the kernel's cap still apply."
+      vars:
+        _infinity: |
+          [Service]
+          LimitNOFILE=infinity
+
+    - name: (e) read the task files
+      set_fact:
+        _nginx_tasks: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/nginx.yml') }}"
+        _preview_tasks: "{{ lookup('file', playbook_dir ~ '/../tasks/takeover/preview.yml') }}"
+
+    - name: (e) assert the drop-in is read before the sizing, and both use the filter
+      assert:
+        that:
+          - _read > 0
+          - _read < _size
+          - _size < _unit
+          - _nginx_tasks is search('nginx_limits[(]_nr_open[.]stdout')
+          - _nginx_tasks is search('nginx_worker_connections. "[{][{] _nginx_limits[.]connections [}][}]"')
+          - _preview_tasks is search('[|] nginx_limits[(]')
+        success_msg: "the run reads its drop-in first and sizes through the filter; the preview does the same."
+      vars:
+        _read: "{{ _nginx_tasks.find(\"name: Read the role's nginx unit drop-in\") }}"
+        _size: "{{ _nginx_tasks.find('name: Size the file limits and the listen queue') }}"
+        _unit: "{{ _nginx_tasks.find('name: Point the unit at the role') }}"
