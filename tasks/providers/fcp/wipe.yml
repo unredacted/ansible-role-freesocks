@@ -176,6 +176,7 @@
     - /etc/apt/sources.list.d/cloudflare-client.list
     - /etc/apt/keyrings/cloudflare-warp-archive-keyring.asc
     - /var/lib/cloudflare-warp
+    - "{{ freesocks_warp_sysctl_file }}"
   become: yes
 
 # Caddy itself (the package, the caddy user, its home with the ACME account

@@ -397,3 +397,8 @@ freesocks_warp_check_delay: 5
 # Files warp-svc may hold open: every member connection a Freedom node routes
 # to WARP is one socket of it (systemd's default soft limit is 1024).
 freesocks_warp_limit_nofile: 1048576
+# The role's drop-in that holds the proxy port back from the kernel's outgoing
+# ports (net.ipv4.ip_local_reserved_ports), so no outgoing connection takes it
+# while warp-svc is down. Removed when WARP is taken down or wiped; the kernel
+# keeps holding the port back until the next boot.
+freesocks_warp_sysctl_file: /etc/sysctl.d/62-freesocks-warp.conf

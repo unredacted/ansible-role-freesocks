@@ -509,7 +509,8 @@ def fcp_takeover_report(r):
         add("WARP egress: decided by FCP's bootstrap answer (egress.warp), which a preview does not ask "
             "for: where FCP asks, %s; where not, %s." % (
                 "the client is configured (installed%s)" % (", running" if warp_up else "") if warp_in
-                else "%s is INSTALLED from Cloudflare's repository and registered" % st.get("warp_package"),
+                else "%s is INSTALLED from Cloudflare's repository and registered, its port held back "
+                     "from outgoing connections" % st.get("warp_package"),
                 "an earlier proxy is taken down" if warp_in else "nothing"))
     else:
         add("WARP egress: %s." % ("taken down (stopped, disabled, masked)" if warp_in else "not used"))

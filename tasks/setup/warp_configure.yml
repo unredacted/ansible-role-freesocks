@@ -17,6 +17,50 @@
     _warp_re_local: '^\s*\S+\s+\S+\s+\S+\s+(\S+).*$'
     _warp_re_trace: '^warp=(on|plus)$'
 
+# The proxy port is in the kernel's range for outgoing ports (15000-64000 on
+# the nodes), so an outgoing connection (Xray's included) could take it while
+# warp-svc is down, and the proxy would then not start. It is held back in a
+# drop-in of the role's before warp-svc starts: the kernel's list as it is,
+# less a port an earlier run held back (named in the drop-in), plus this one
+# (filter_plugins/warp_ports.py). Ports already in use keep their connections.
+- name: Read the role's WARP sysctl drop-in
+  command: cat {{ freesocks_warp_sysctl_file }}
+  register: _warp_sysctl_read
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Read the ports the kernel holds back
+  command: sysctl -n net.ipv4.ip_local_reserved_ports
+  register: _warp_reserved_now
+  changed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Work out the ports to hold back
+  set_fact:
+    _warp_reserved: >-
+      {{ _warp_reserved_now.stdout
+         | warp_reserved_ports(_warp_port,
+                               ((_warp_sysctl_read.stdout | default(''))
+                                | regex_findall('(?m)^# port: ([0-9]+) *$') | first | default(''))) }}
+
+- name: Hold the proxy port back from outgoing connections
+  copy:
+    content: |
+      # Managed by ansible-role-freesocks (WARP egress): the WARP proxy's port,
+      # held back from the kernel's outgoing ports. Edits here are overwritten.
+      # port: {{ _warp_port | int }}
+      net.ipv4.ip_local_reserved_ports = {{ _warp_reserved.value }}
+    dest: "{{ freesocks_warp_sysctl_file }}"
+    mode: '0644'
+  register: _warp_sysctl_written
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Apply it
+  command: sysctl -p {{ freesocks_warp_sysctl_file }}
+  become: "{{ _fcp_become | default(true) }}"
+  when: (_warp_sysctl_written is changed) or not (_warp_reserved.covered | bool)
+
 - name: Look at warp-svc
   command: systemctl is-enabled warp-svc
   register: _warp_enabled

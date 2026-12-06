@@ -25,7 +25,13 @@
 #       (l2) again: nothing changes; (l3) no unit: nothing at all;
 #       (l4) a WARP client without the role's drop-in is not the role's:
 #       left running, untouched;
-#   (s) the structure: defaults, the drop-in, main.yml's gate, the wipe.
+#   (m) the proxy port is held back from the kernel's outgoing ports
+#       (tests/fake_sysctl.py behind `sysctl`): in (a) on an empty list,
+#       applied once and not again in (b), moved with the port in (e) (the
+#       earlier one let go), another list kept, the drop-in gone in (l);
+#       (m2) the filter's cases (filter_plugins/warp_ports.py);
+#   (s) the structure: defaults, the drop-in, main.yml's gate, the wipe, the
+#       port held back before warp-svc starts.
 #
 # Run: ansible-playbook tests/test_warp_egress.yml
 - hosts: localhost
@@ -39,6 +45,9 @@
     _warp_port: 40000
     # The role's unit drop-in: what marks a WARP client as the role's own.
     _warp_dropin_path: "{{ playbook_dir }}/.warp/freesocks.conf"
+    # The role's sysctl drop-in for the held-back port, and the fake kernel.
+    freesocks_warp_sysctl_file: "{{ playbook_dir }}/.warp/62-freesocks-warp.conf"
+    _kernel_file: "{{ playbook_dir }}/.warp/kernel.json"
     freesocks_warp_check_tries: 2
     freesocks_warp_check_delay: 0
     # A fresh install: the package's unit, nothing configured.
@@ -82,6 +91,7 @@
   environment:
     PATH: "{{ playbook_dir }}/.warp/bin:{{ lookup('env', 'PATH') }}"
     FAKE_WARP_STATE: "{{ playbook_dir }}/.warp/host.json"
+    FAKE_SYSCTL_STATE: "{{ playbook_dir }}/.warp/kernel.json"
   tasks:
     - block:
         - name: Prepare the fake host
@@ -95,6 +105,17 @@
             dest: "{{ _dir }}/bin/{{ item }}"
             state: link
           loop: [warp-cli, systemctl, ss, curl]
+
+        - name: Put the fake sysctl on the PATH
+          file:
+            src: "{{ playbook_dir }}/fake_sysctl.py"
+            dest: "{{ _dir }}/bin/sysctl"
+            state: link
+
+        - name: A kernel that holds no port back
+          copy:
+            dest: "{{ _kernel_file }}"
+            content: '{"net.ipv4.ip_local_reserved_ports": ""}'
 
         # (a)
         - name: (a) a fresh install
@@ -122,6 +143,17 @@
               - _warp_report.ready | bool
               - _warp_report.port | int == 40000
             success_msg: "a fresh node is registered once and serves WARP on 127.0.0.1:40000."
+        - name: (m) the port is held back, in the role's drop-in and the kernel
+          vars:
+            _k: "{{ lookup('file', _kernel_file) | from_json }}"
+            _f: "{{ lookup('file', freesocks_warp_sysctl_file) }}"
+          assert:
+            that:
+              - _k['net.ipv4.ip_local_reserved_ports'] == '40000'
+              - _f is search('(?m)^# port[:] 40000$')
+              - _f is search('(?m)^net[.]ipv4[.]ip_local_reserved_ports = 40000$')
+              - lookup('file', _kernel_file ~ '.applied').splitlines() | length == 1
+            success_msg: "port 40000 is held back from outgoing connections."
 
         # (b)
         - name: (b) forget the calls so far
@@ -139,7 +171,8 @@
             that:
               - _calls | map('intersect', _changing) | select | list | length == 0
               - _warp_report.ready | bool
-            success_msg: "idempotent: a second run only reads."
+              - lookup('file', _kernel_file ~ '.applied').splitlines() | length == 1
+            success_msg: "idempotent: a second run only reads (the held-back port too)."
 
         # (c)
         - name: (c) a node an earlier run took down
@@ -198,7 +231,46 @@
               - (lookup('file', _state_file) | from_json).port == 40001
               - _warp_report.ready | bool
               - _warp_report.port | int == 40001
-            success_msg: "the port FCP names is the port served and reported."
+              - (lookup('file', _kernel_file) | from_json)['net.ipv4.ip_local_reserved_ports'] == '40001'
+              - lookup('file', freesocks_warp_sysctl_file) is search('(?m)^# port[:] 40001$')
+            success_msg: "the port FCP names is the port served, held back and reported; the earlier one let go."
+
+        # (m) another list is kept
+        - name: (m) a kernel that holds other ports back
+          copy:
+            dest: "{{ _kernel_file }}"
+            content: '{"net.ipv4.ip_local_reserved_ports": "5000,8000-8100"}'
+        - name: (m) a ready node again
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _ready | to_nice_json }}"
+        - name: (m) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_configure.yml
+        - name: (m) the other ports stay held back, 40000 joins them
+          assert:
+            that:
+              - (lookup('file', _kernel_file) | from_json)['net.ipv4.ip_local_reserved_ports'] == '5000,8000-8100,40000'
+            success_msg: "a list someone else set is kept."
+
+        # (m2)
+        - name: (m2) the filter's cases
+          assert:
+            that:
+              - >-
+                ('' | warp_reserved_ports(40000)) == {'value': '40000', 'covered': false}
+              - >-
+                ('40000' | warp_reserved_ports(40000, '40000')) == {'value': '40000', 'covered': true}
+              - >-
+                ('40000' | warp_reserved_ports(40001, '40000')) == {'value': '40001', 'covered': false}
+              - >-
+                ('39000-41000' | warp_reserved_ports(40000)) == {'value': '39000-41000,40000', 'covered': true}
+              - >-
+                ('5000,40000,5000' | warp_reserved_ports(40000)) == {'value': '5000,40000', 'covered': true}
+              - >-
+                ('40000' | warp_reserved_ports(40001)) == {'value': '40000,40001', 'covered': false}
+            success_msg: "kept, let go and covered as they should be."
 
         # (f) and (g)
         - name: (f) and (g) a port that is not warp-svc's on loopback alone
@@ -295,7 +367,8 @@
               - _h.calls.index(['warp-cli', '--accept-tos', 'disconnect']) < _h.calls.index(['systemctl', 'stop', 'warp-svc'])
               - "['systemctl', 'disable', 'warp-svc'] in _h.calls"
               - "['systemctl', 'mask', 'warp-svc'] in _h.calls"
-            success_msg: "taken down and masked, the registration kept."
+              - freesocks_warp_sysctl_file is not exists
+            success_msg: "taken down and masked, the registration kept, the held-back port's drop-in removed."
         - name: (l2) forget the calls so far
           copy:
             dest: "{{ _state_file }}"
@@ -328,6 +401,7 @@
           set_fact:
             _defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
             _main: "{{ lookup('file', playbook_dir ~ '/../tasks/main.yml') }}"
+            _configure: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/warp_configure.yml') }}"
             _wipe: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/wipe.yml') }}"
         - name: (s) render the drop-in with the defaults
           set_fact:
@@ -355,6 +429,9 @@
               - "'path: /etc/systemd/system/warp-svc.service.d/freesocks.conf' in _wipe"
               - "_wipe.index('registration delete') < _wipe.index('name: Remove the WARP client')"
               - "_wipe.index('name: Remove the WARP client') < _wipe.index('name: Tell FCP the machine is wiped')"
+              - "'freesocks_warp_sysctl_file' in _wipe"
+              - _defaults.freesocks_warp_sysctl_file == '/etc/sysctl.d/62-freesocks-warp.conf'
+              - "_configure.index('name: Hold the proxy port back') < _configure.index('name: Enable and start warp-svc')"
             success_msg: "defaults, drop-in, gate and wipe order in place."
       always:
         - name: Remove the fake host
