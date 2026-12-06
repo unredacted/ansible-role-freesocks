@@ -93,3 +93,10 @@
           warp-svc still holds a listener after being stopped
           ({{ _warp_listeners.stdout | trim }}).
         success_msg: "no WARP proxy on this node."
+
+    # The kernel keeps holding the port back until the next boot: harmless.
+    - name: Remove the role's WARP sysctl drop-in
+      file:
+        path: "{{ freesocks_warp_sysctl_file }}"
+        state: absent
+      become: "{{ _fcp_become | default(true) }}"
