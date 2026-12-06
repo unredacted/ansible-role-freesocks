@@ -1,8 +1,8 @@
 ---
 # tests/test_warp_egress.yml
 #
-# Offline test of tasks/setup/warp_configure.yml and warp_absent.yml against a
-# fake WARP host (tests/fake_warp.py behind `warp-cli`, `systemctl`, `ss` and
+# Offline test of tasks/setup/warp_port_hold.yml, warp_configure.yml and
+# warp_absent.yml against a fake WARP host (tests/fake_warp.py behind `warp-cli`, `systemctl`, `ss` and
 # `curl` on PATH, the host in a JSON file):
 #   (a) a fresh install: warp-svc enabled and started, one registration made,
 #       MASQUE, the port set before proxy mode, connected; the proxy is
@@ -29,9 +29,10 @@
 #       (tests/fake_sysctl.py behind `sysctl`): in (a) on an empty list,
 #       applied once and not again in (b), moved with the port in (e) (the
 #       earlier one let go), another list kept, the drop-in gone in (l);
-#       (m2) the filter's cases (filter_plugins/warp_ports.py);
+#       (m2) the filter's cases (filter_plugins/warp_ports.py); (m3) a port
+#       held back before the role came is never let go;
 #   (s) the structure: defaults, the drop-in, main.yml's gate, the wipe, the
-#       port held back before warp-svc starts.
+#       port held back before the install or any restart of warp-svc.
 #
 # Run: ansible-playbook tests/test_warp_egress.yml
 - hosts: localhost
@@ -122,6 +123,10 @@
           copy:
             dest: "{{ _state_file }}"
             content: "{{ _fresh | to_nice_json }}"
+        - name: (a) hold the port back
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_port_hold.yml
         - name: (a) run
           include_role:
             name: ansible-role-freesocks
@@ -160,6 +165,10 @@
           copy:
             dest: "{{ _state_file }}"
             content: "{{ (lookup('file', _state_file) | from_json) | combine({'calls': []}) | to_nice_json }}"
+        - name: (b) hold the port back
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_port_hold.yml
         - name: (b) the same again
           include_role:
             name: ansible-role-freesocks
@@ -219,6 +228,12 @@
           copy:
             dest: "{{ _state_file }}"
             content: "{{ _ready | to_nice_json }}"
+        - name: (e) hold the port back
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_port_hold.yml
+          vars:
+            _warp_port: 40001
         - name: (e) run on 40001
           include_role:
             name: ansible-role-freesocks
@@ -244,6 +259,10 @@
           copy:
             dest: "{{ _state_file }}"
             content: "{{ _ready | to_nice_json }}"
+        - name: (m) hold the port back
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_port_hold.yml
         - name: (m) run
           include_role:
             name: ansible-role-freesocks
@@ -259,18 +278,60 @@
           assert:
             that:
               - >-
-                ('' | warp_reserved_ports(40000)) == {'value': '40000', 'covered': false}
+                ('' | warp_reserved_ports(40000)) == {'value': '40000', 'covered': false, 'owned': true}
               - >-
-                ('40000' | warp_reserved_ports(40000, '40000')) == {'value': '40000', 'covered': true}
+                ('40000' | warp_reserved_ports(40000, '40000')) == {'value': '40000', 'covered': true, 'owned': true}
               - >-
-                ('40000' | warp_reserved_ports(40001, '40000')) == {'value': '40001', 'covered': false}
+                ('40000' | warp_reserved_ports(40001, '40000')) == {'value': '40001', 'covered': false, 'owned': true}
               - >-
-                ('39000-41000' | warp_reserved_ports(40000)) == {'value': '39000-41000,40000', 'covered': true}
+                ('39000-41000' | warp_reserved_ports(40000)) == {'value': '39000-41000,40000', 'covered': true, 'owned': false}
               - >-
-                ('5000,40000,5000' | warp_reserved_ports(40000)) == {'value': '5000,40000', 'covered': true}
+                ('5000,40000,5000' | warp_reserved_ports(40000)) == {'value': '5000,40000', 'covered': true, 'owned': false}
               - >-
-                ('40000' | warp_reserved_ports(40001)) == {'value': '40000,40001', 'covered': false}
+                ('40000' | warp_reserved_ports(40001)) == {'value': '40000,40001', 'covered': false, 'owned': true}
             success_msg: "kept, let go and covered as they should be."
+
+        # (m3)
+        - name: (m3) a kernel that held 40000 back before the role came, no drop-in
+          copy:
+            dest: "{{ _kernel_file }}"
+            content: '{"net.ipv4.ip_local_reserved_ports": "40000"}'
+        - name: (m3) no drop-in of the role's yet
+          file:
+            path: "{{ freesocks_warp_sysctl_file }}"
+            state: absent
+        - name: (m3) hold 40000
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_port_hold.yml
+        - name: (m3) the drop-in does not claim it
+          assert:
+            that:
+              - lookup('file', freesocks_warp_sysctl_file) is not search('(?m)^# port[:] ')
+              - lookup('file', freesocks_warp_sysctl_file) is search('(?m)^# held back before the role came[:] 40000$')
+              - (lookup('file', _kernel_file) | from_json)['net.ipv4.ip_local_reserved_ports'] == '40000'
+            success_msg: "a port held back already is not the role's."
+        - name: (m3) FCP names another port
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_port_hold.yml
+          vars:
+            _warp_port: 40001
+        - name: (m3) 40000 stays held back, 40001 is the role's
+          assert:
+            that:
+              - (lookup('file', _kernel_file) | from_json)['net.ipv4.ip_local_reserved_ports'] == '40000,40001'
+              - lookup('file', freesocks_warp_sysctl_file) is search('(?m)^# port[:] 40001$')
+            success_msg: "a port held back before the role came is never let go."
+        - name: (m3) back to 40000
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/warp_port_hold.yml
+        - name: (m3) 40001 let go, 40000 kept
+          assert:
+            that:
+              - (lookup('file', _kernel_file) | from_json)['net.ipv4.ip_local_reserved_ports'] == '40000'
+            success_msg: "the role lets go only of its own port."
 
         # (f) and (g)
         - name: (f) and (g) a port that is not warp-svc's on loopback alone
@@ -402,6 +463,7 @@
             _defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
             _main: "{{ lookup('file', playbook_dir ~ '/../tasks/main.yml') }}"
             _configure: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/warp_configure.yml') }}"
+            _warp: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/warp.yml') }}"
             _wipe: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/wipe.yml') }}"
         - name: (s) render the drop-in with the defaults
           set_fact:
@@ -431,7 +493,10 @@
               - "_wipe.index('name: Remove the WARP client') < _wipe.index('name: Tell FCP the machine is wiped')"
               - "'freesocks_warp_sysctl_file' in _wipe"
               - _defaults.freesocks_warp_sysctl_file == '/etc/sysctl.d/62-freesocks-warp.conf'
-              - "_configure.index('name: Hold the proxy port back') < _configure.index('name: Enable and start warp-svc')"
+              - "'ip_local_reserved_ports' not in _configure"
+              - "_warp.index('include_tasks: setup/warp_port_hold.yml') < _warp.index('include_tasks: setup/warp_repo.yml')"
+              - "_warp.index('include_tasks: setup/warp_port_hold.yml') < _warp.index('name: Install the WARP client')"
+              - "_warp.index('include_tasks: setup/warp_port_hold.yml') < _warp.index('name: Restart warp-svc with the drop-in')"
             success_msg: "defaults, drop-in, gate and wipe order in place."
       always:
         - name: Remove the fake host

@@ -4,6 +4,7 @@
 # not off). FCP owns the Xray routing that sends chosen sites through it; the
 # role provides the proxy only:
 #
+#   the port held back from outgoing connections (warp_port_hold.yml),
 #   Cloudflare's client from its signed apt repository (warp_repo.yml), warp-svc
 #   confined by a unit drop-in, then warp_configure.yml: one free registration
 #   per node (made once, kept across runs), MASQUE, local proxy mode on
@@ -26,6 +27,10 @@
       - _warp_port | int <= 65535
       - _warp_port | int != _fcp_bootstrap.nodePort | int
     fail_msg: "FCP named an unusable WARP proxy port ({{ _fcp_bootstrap.egress.warp.port | default('none') }})"
+
+# Before the install and the restart below, either of which starts warp-svc.
+- name: Hold the proxy port back from outgoing connections
+  include_tasks: setup/warp_port_hold.yml
 
 - name: Add Cloudflare's apt repository
   include_tasks: setup/warp_repo.yml
