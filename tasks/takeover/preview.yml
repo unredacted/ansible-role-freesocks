@@ -361,6 +361,8 @@
                        'modules_file': node_sysctl_modules_file,
                        'nftables_file': fcp_firewall_nftables_file,
                        'warp': freesocks_warp_egress, 'warp_package': freesocks_warp_package,
+                       'router_ports': [freesocks_router_port_min | int, freesocks_router_port_max | int],
+                       'router_sysctl_file': freesocks_router_sysctl_file,
                        'secret_days': remnawave_node_secret_min_days | int},
           'problems': _takeover_problems}
          | fcp_takeover_report }}

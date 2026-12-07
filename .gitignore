@@ -20,6 +20,7 @@ tests/.compose.rendered
 tests/.node_secret/
 tests/.warp/
 tests/.warp-report/
+tests/.router/
 tests/.takeover/
 tests/.takeover-preview/
 tests/.takeover-preview-planted/

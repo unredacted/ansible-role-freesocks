@@ -317,6 +317,7 @@
               - _r is search('Kernel drop-in /etc/sysctl.d/60-freesocks-node.conf. WRITTEN .net.core.default_qdisc = fq, net.core.rmem_max = 16777216, net.core.wmem_max = 16777216, net.ipv4.tcp_congestion_control = bbr, net.ipv4.tcp_tw_reuse = 1.')
               - _r is search('tcp_bbr is loaded at boot from /etc/modules-load.d/freesocks-node.conf .WRITTEN.')
               - _r is search('Kernel. ens3 .the default routes. get the fq qdisc')
+              - _r is search('FCP.s router ports 10400-10499. held back from outgoing connections ./etc/sysctl.d/63-freesocks-router.conf')
               - _r is search('Packages. would install expect[.]')
               - _r is search('nginx RESTARTS once, so its open sessions drop once. the role.s unit drop-in /etc/systemd/system/nginx.service.d/freesocks.conf is written')
               - _r is search('WARP egress. decided by FCP.s bootstrap answer')

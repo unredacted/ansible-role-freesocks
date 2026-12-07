@@ -18,6 +18,11 @@
 # proxy is warp-svc's on 127.0.0.1 and goes out through WARP (setup/warp.yml),
 # false where freesocks_warp_egress is off. FCP turns the route on only once
 # every Freedom node of the backend reported ready at its current revision.
+#
+# `routerPortsFree`: the ports of FCP's cover-site router range nothing
+# listens on (setup/router_ports.yml), sorted. FCP turns a router on only once
+# every role-run node of the profile reported its port free at its current
+# revision. Left out when the listeners could not be read (no claim).
 
 - name: Read the node's view before reporting
   uri:
@@ -66,7 +71,10 @@
                       'port': (_warp_report.port if _warp_report is defined
                                else (_fcp_bootstrap.egress.warp.port | default(40000))) | int}}
                    if (_fcp_bootstrap.egress is defined and _fcp_bootstrap.egress is mapping
-                       and _fcp_bootstrap.egress.warp is defined and _fcp_bootstrap.egress.warp is mapping) else {}) }}
+                       and _fcp_bootstrap.egress.warp is defined and _fcp_bootstrap.egress.warp is mapping) else {})
+         | combine({'routerPortsFree': _router_ports_scan.free | map('int') | sort}
+                   if (_router_ports_scan is defined and _router_ports_scan is mapping
+                       and (_router_ports_scan.ok | bool)) else {}) }}
     status_code: [200]
     return_content: yes
     timeout: 30

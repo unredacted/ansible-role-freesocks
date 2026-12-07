@@ -402,3 +402,17 @@ freesocks_warp_limit_nofile: 1048576
 # while warp-svc is down. Removed when WARP is taken down or wiped; the kernel
 # keeps holding the port back until the next boot.
 freesocks_warp_sysctl_file: /etc/sysctl.d/62-freesocks-warp.conf
+
+# --- FCP's cover-site router ports ------------------------------------------------
+# FCP's per-name REALITY cover-site router binds a loopback port of this range
+# on every node of a config profile (FCP lib/backend/sniRouter.ts
+# ROUTER_PORT_RANGE: keep them equal). Every run holds the range back from the
+# kernel's outgoing ports and reports the ports of it nothing listens on
+# (`routerPortsFree`), which FCP waits for before it turns a router on
+# (tasks/setup/router_ports.yml).
+freesocks_router_port_min: 10400
+freesocks_router_port_max: 10499
+# The role's drop-in that holds the range back (net.ipv4.ip_local_reserved_ports).
+# Read after the WARP one at boot, so it carries the WARP port too while WARP
+# holds it. Removed by a wipe; the kernel keeps the range back until the next boot.
+freesocks_router_sysctl_file: /etc/sysctl.d/63-freesocks-router.conf
