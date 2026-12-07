@@ -489,6 +489,12 @@ def fcp_takeover_report(r):
                 "(a preview cannot read a qdisc): its queued packets drop once, connections stay up." % (
                     ", ".join(devs)))
 
+    # setup/router_ports.yml: every run, whatever the node serves.
+    rp = st.get("router_ports") or []
+    if len(rp) == 2:
+        add("FCP's router ports %d-%d: held back from outgoing connections (%s, WRITTEN if it differs), "
+            "and the ones nothing listens on reported to FCP." % (rp[0], rp[1], st.get("router_sysctl_file")))
+
     # --- packages
     missing = [p for p in BASE_PACKAGES if p not in packages]
     # setup/docker.yml installs Docker's own packages (and repository) unless

@@ -16,8 +16,10 @@
 #            render compose, start the node ->
 #            [egress.warp, Freedom nodes] the local WARP egress proxy,
 #            [no egress.warp] take an earlier run's WARP proxy out of the way ->
-#            report applied (and which ports the firewall lets in, and whether
-#            the WARP proxy is ready) -> [optional] wait for machine_ready
+#            hold FCP's router ports back, read which of them are free ->
+#            report applied (and which ports the firewall lets in, whether
+#            the WARP proxy is ready, which router ports are free) ->
+#            [optional] wait for machine_ready
 #   takeover the first deploy on a machine that runs a node the role did not
 #            set up (an adopted node): checked first (takeover/), then the
 #            same sequence under the adopted node's name; the old node
@@ -224,6 +226,11 @@
       when:
         - _warp_asked | bool
         - freesocks_warp_egress == 'off'
+
+    # After the node and the WARP proxy are up: the scan sees what listens
+    # once the run is done, and the drop-in is written after the WARP one.
+    - name: Hold FCP's router ports back and read which are free
+      include_tasks: setup/router_ports.yml
 
     - name: Report the applied revision
       include_tasks: providers/fcp/applied.yml

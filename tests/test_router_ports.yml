@@ -1,0 +1,498 @@
+---
+# tests/test_router_ports.yml
+#
+# Offline test of FCP's cover-site router ports (tasks/setup/router_ports.yml,
+# filter_plugins/router_ports.py) and their report:
+#   (p) reading `ss -Htln`: v4, v6, wildcard (* 0.0.0.0 [::]), a v4-mapped and
+#       a scoped address, a port held (Xray's router among them), ports just
+#       outside the range, no listener at all; a line that cannot be read
+#       (a header) is no claim (ok false);
+#   (r) the reservation, as sets of ports: an empty kernel list, another
+#       list kept, the earlier range not doubled, the kernel's merged ranges
+#       kept, covered, a port of the range held back before the role came
+#       named and kept when the range moves, the WARP port carried while the WARP drop-in holds it
+#       as the role's and let go once it does not (taken down, moved), a WARP
+#       port held back before the role came never carried, a list that
+#       cannot be read refused;
+#   (t) the task file against tests/fake_sysctl.py and tests/fake_ss.py:
+#       (t1) a fresh kernel: the drop-in written and applied, the free ports
+#       read; (t2) again: nothing written or applied; (t3) a WARP drop-in
+#       that holds 40000: carried; (t4) WARP taken down: let go; (t5) another
+#       list (and the front's port range below the router range) kept;
+#       (t6) an `ss` that fails: no claim; (t7) a port of the range held
+#       back before the role came: named in the drop-in, kept when the range
+#       moves;
+#   (rep) the report against tests/mock_fcp.py: `routerPortsFree` sent as
+#       sorted JSON integers (an empty list too), left out when the scan made
+#       no claim; the mock refuses a malformed one as FCP does;
+#   (s) the structure: defaults (FCP's range), main.yml's order (after the
+#       WARP proxy, before the report), the drop-in read after WARP's at
+#       boot, the wipe removing it.
+#
+# Run: ansible-playbook tests/test_router_ports.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _dir: "{{ playbook_dir }}/.router"
+    _fcp_become: false
+    _kernel_file: "{{ playbook_dir }}/.router/kernel.json"
+    _ss_file: "{{ playbook_dir }}/.router/ss.txt"
+    freesocks_router_port_min: 10400
+    freesocks_router_port_max: 10499
+    freesocks_router_sysctl_file: "{{ playbook_dir }}/.router/63-freesocks-router.conf"
+    freesocks_warp_sysctl_file: "{{ playbook_dir }}/.router/62-freesocks-warp.conf"
+    # Listeners in and around the range: v4, v6, wildcard, mapped, scoped.
+    _ss_mixed: |
+      LISTEN 0      4096           0.0.0.0:22             0.0.0.0:*
+      LISTEN 0      4096         127.0.0.1:10400          0.0.0.0:*    users:(("xray",pid=10,fd=7))
+      LISTEN 0      4096             [::1]:10401             [::]:*
+      LISTEN 0      511                  *:10402                *:*
+      LISTEN 0      4096 [::ffff:127.0.0.1]:10403                *:*
+      LISTEN 0      4096   [2001:db8::10]:10410             [::]:*
+      LISTEN 0      4096        192.0.2.10:10499          0.0.0.0:*
+      LISTEN 0      4096     127.0.0.53%lo:53             0.0.0.0:*
+      LISTEN 0      4096   [fe80::1%eth0]:10405             [::]:*
+      LISTEN 0      4096         127.0.0.1:10399          0.0.0.0:*
+      LISTEN 0      4096              [::]:10500             [::]:*
+    _free_mixed: "{{ range(10404, 10499) | reject('in', [10405, 10410]) | list }}"
+    # A node with only SSH and the node API listening.
+    _ss_plain: |
+      LISTEN 0      4096           0.0.0.0:22             0.0.0.0:*
+      LISTEN 0      4096              [::]:22                [::]:*
+      LISTEN 0      4096         192.0.2.10:2222          0.0.0.0:*
+    _all: "{{ range(10400, 10500) | list }}"
+    # Real control characters, from YAML (never a backslash inside Jinja).
+    _nl: "\n"
+    _tabbed: "5000\t40000"
+    # The mock FCP (rep).
+    _port: 8835
+    _mock: "http://127.0.0.1:8835"
+    fcp_api_url: "http://127.0.0.1:8835"
+    fcp_api_token: "fsv1_test_token_for_the_mock"
+    fcp_remnawave_panel_slug: "panel-a"
+    fcp_role_contract_version: 2
+    fcp_registration_retries: 3
+    fcp_registration_delay: 0
+    fcp_wait_machine_ready: false
+    fcp_firewall_backend: none
+    fcp_firewall_assume_open: true
+    node_mode: privacy-reality
+    node_name: "amber-otter-cove"
+    node_machine_name: ""
+    node_label: ""
+    node_origin_hostname: ""
+    remnawave_node_install_dir: "{{ playbook_dir }}/.router/install"
+    remnawave_node_address_effective: "100.100.64.8"
+    _public_v4: "203.0.113.11"
+    _public_v6: ""
+  environment:
+    PATH: "{{ playbook_dir }}/.router/bin:{{ lookup('env', 'PATH') }}"
+    FAKE_SYSCTL_STATE: "{{ playbook_dir }}/.router/kernel.json"
+    FAKE_SS_OUT: "{{ playbook_dir }}/.router/ss.txt"
+  tasks:
+    # The role's filters load with the role; nothing of it runs.
+    - name: Load the role (for its filters)
+      import_role:
+        name: ansible-role-freesocks
+        tasks_from: takeover/guard.yml
+      when: false
+
+    # (p)
+    - name: (p) reading the listeners
+      assert:
+        that:
+          - >-
+            (_ss_mixed | router_ports_free(10400, 10499)) == {'ok': true, 'free': _free_mixed}
+          - >-
+            (_ss_plain | router_ports_free(10400, 10499)) == {'ok': true, 'free': _all}
+          - >-
+            ('' | router_ports_free(10400, 10499)) == {'ok': true, 'free': _all}
+          - ('LISTEN 0 4096 *:10450 *:*' | router_ports_free(10400, 10499)).free == (_all | reject('equalto', 10450) | list)
+          - ('LISTEN 0 4096 [::]:10450 [::]:*' | router_ports_free(10400, 10499)).free == (_all | reject('equalto', 10450) | list)
+          - ('LISTEN 0 4096 0.0.0.0:10450 0.0.0.0:*' | router_ports_free(10400, 10499)).free == (_all | reject('equalto', 10450) | list)
+          - (_ss_mixed | router_ports_free(10400, 10499)).free | map('type_debug') | unique | list == ['int']
+          # Every port held: an empty claim, still a claim.
+          - >-
+            ((_all | map('string') | map('regex_replace', '^', 'LISTEN 0 4096 127.0.0.1:')
+                   | map('regex_replace', '$', ' 0.0.0.0:*') | join(_nl))
+             | router_ports_free(10400, 10499)) == {'ok': true, 'free': []}
+          # A header (ss without -H) or anything else unreadable: no claim.
+          - >-
+            (('State Recv-Q Send-Q Local Address:Port Peer Address:Port' ~ _nl ~ _ss_plain)
+             | router_ports_free(10400, 10499)) == {'ok': false, 'free': []}
+          - ('garbage' | router_ports_free(10400, 10499)).ok == false
+        success_msg: "v4, v6, wildcard, mapped, scoped, held, empty and unreadable read as they should."
+
+    # (r)
+    - name: (r) the reservation
+      vars:
+        _own: "# range: 10400-10499\n"
+        _own_warp: "# range: 10400-10499\n# warp port: 40000\n"
+        _own_kept: "# range: 10400-10499\n# held back before the role came: 10450\n"
+        _warp_owned: "# port: 40000\nnet.ipv4.ip_local_reserved_ports = 40000\n"
+        _warp_moved: "# port: 40001\nnet.ipv4.ip_local_reserved_ports = 40001\n"
+        _warp_foreign: "# held back before the role came: 40000\nnet.ipv4.ip_local_reserved_ports = 40000\n"
+      assert:
+        that:
+          - >-
+            ('' | router_reserved_ports(10400, 10499)) == {'value': '10400-10499', 'covered': false, 'warp': none, 'kept': ''}
+          # Another list kept, in order, the range added.
+          - >-
+            ('5000,30000-30010' | router_reserved_ports(10400, 10499)) == {'value': '5000,10400-10499,30000-30010', 'covered': false, 'warp': none, 'kept': ''}
+          # Tabs, as fake sysctl and some kernels print a list.
+          - (_tabbed | router_reserved_ports(10400, 10499)).value == '5000,10400-10499,40000'
+          # An earlier run's range: not doubled, covered.
+          - >-
+            ('10400-10499' | router_reserved_ports(10400, 10499, _own)) == {'value': '10400-10499', 'covered': true, 'warp': none, 'kept': ''}
+          # The kernel merged another entry into the range: kept.
+          - >-
+            ('10400-10500' | router_reserved_ports(10400, 10499, _own)) == {'value': '10400-10500', 'covered': true, 'warp': none, 'kept': ''}
+          - >-
+            ('10000-20000' | router_reserved_ports(10400, 10499)) == {'value': '10000-20000', 'covered': true, 'warp': none, 'kept': '10400-10499'}
+          # The WARP drop-in holds 40000 as the role's: carried.
+          - >-
+            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own, _warp_owned)) == {'value': '10400-10499,40000', 'covered': true, 'warp': 40000, 'kept': ''}
+          # Carried even when the kernel lost it (the drop-in sets the list at boot).
+          - >-
+            ('10400-10499' | router_reserved_ports(10400, 10499, _own, _warp_owned)) == {'value': '10400-10499,40000', 'covered': true, 'warp': 40000, 'kept': ''}
+          # WARP taken down (its drop-in gone): the port carried before is let go.
+          - >-
+            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own_warp, '')) == {'value': '10400-10499', 'covered': true, 'warp': none, 'kept': ''}
+          # WARP moved to 40001: 40000 let go, 40001 carried.
+          - >-
+            ('10400-10499,40000-40001' | router_reserved_ports(10400, 10499, _own_warp, _warp_moved)) == {'value': '10400-10499,40001', 'covered': true, 'warp': 40001, 'kept': ''}
+          # A WARP port held back before the role came: kept as another's, never carried.
+          - >-
+            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own, _warp_foreign)) == {'value': '10400-10499,40000', 'covered': true, 'warp': none, 'kept': ''}
+          - >-
+            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own_warp, _warp_foreign)) == {'value': '10400-10499', 'covered': true, 'warp': none, 'kept': ''}
+          # A port of the range held back before the role came: named, never let go.
+          - >-
+            ('10450' | router_reserved_ports(10400, 10499)) == {'value': '10400-10499', 'covered': false, 'warp': none, 'kept': '10450'}
+          - >-
+            ('10400-10499' | router_reserved_ports(10400, 10499, _own_kept)) == {'value': '10400-10499', 'covered': true, 'warp': none, 'kept': '10450'}
+          # The range moves: the role's own ports let go, the other's kept.
+          - >-
+            ('10400-10499' | router_reserved_ports(10500, 10599, _own_kept)) == {'value': '10450,10500-10599', 'covered': false, 'warp': none, 'kept': ''}
+          - >-
+            ('10400-10499' | router_reserved_ports(10500, 10599, _own)) == {'value': '10500-10599', 'covered': false, 'warp': none, 'kept': ''}
+        success_msg: "kept, merged, carried and let go as they should be."
+
+    - name: (r) a list that cannot be read
+      set_fact:
+        _bad: "{{ 'ten,40000' | router_reserved_ports(10400, 10499) }}"
+      register: _bad_result
+      ignore_errors: true
+
+    - name: (r) is refused, never rewritten
+      assert:
+        that:
+          - _bad_result is failed
+          - "'cannot read' in _bad_result.msg"
+        success_msg: "an unreadable list is refused."
+
+    # (t)
+    - block:
+        - name: Prepare the fake host
+          file:
+            path: "{{ _dir }}/bin"
+            state: directory
+
+        - name: Put the fake tools on the PATH
+          file:
+            src: "{{ playbook_dir }}/{{ item.src }}"
+            dest: "{{ _dir }}/bin/{{ item.dest }}"
+            state: link
+          loop:
+            - { src: fake_sysctl.py, dest: sysctl }
+            - { src: fake_ss.py, dest: ss }
+
+        # (t1)
+        - name: (t1) a kernel that holds no port back, Xray's router on 10400
+          copy:
+            dest: "{{ item.dest }}"
+            content: "{{ item.content }}"
+          loop:
+            - { dest: "{{ _kernel_file }}", content: '{"net.ipv4.ip_local_reserved_ports": ""}' }
+            - { dest: "{{ _ss_file }}", content: "{{ _ss_mixed }}" }
+        - name: (t1) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+        - name: (t1) the drop-in written and applied once, the free ports read
+          assert:
+            that:
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^# range[:] 10400-10499$')
+              - lookup('file', freesocks_router_sysctl_file) is not search('warp port')
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^net[.]ipv4[.]ip_local_reserved_ports = 10400-10499$')
+              - (lookup('file', _kernel_file) | from_json)['net.ipv4.ip_local_reserved_ports'] == '10400-10499'
+              - lookup('file', _kernel_file ~ '.applied').splitlines() == [freesocks_router_sysctl_file]
+              - >-
+                _router_ports_scan == {'ok': true, 'free': _free_mixed}
+            success_msg: "held back on a fresh kernel; 10400 (the router) not free."
+
+        # (t2)
+        - name: (t2) run again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+        - name: (t2) nothing written or applied
+          assert:
+            that:
+              - _router_sysctl_written is not changed
+              - lookup('file', _kernel_file ~ '.applied').splitlines() | length == 1
+            success_msg: "a second run changes nothing."
+
+        # (t3)
+        - name: (t3) WARP holds 40000 as the role's (its drop-in, applied)
+          copy:
+            dest: "{{ item.dest }}"
+            content: "{{ item.content }}"
+          loop:
+            - { dest: "{{ freesocks_warp_sysctl_file }}", content: "# port: 40000\nnet.ipv4.ip_local_reserved_ports = 10400-10499,40000\n" }
+            - { dest: "{{ _kernel_file }}", content: '{"net.ipv4.ip_local_reserved_ports": "10400-10499,40000"}' }
+        - name: (t3) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+        - name: (t3) carried
+          assert:
+            that:
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^# warp port[:] 40000$')
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^net[.]ipv4[.]ip_local_reserved_ports = 10400-10499,40000$')
+              - lookup('file', freesocks_router_sysctl_file).splitlines() | select('match', '^$') | list | length == 0
+              - lookup('file', _kernel_file ~ '.applied').splitlines() | length == 2
+            success_msg: "the WARP port is carried, so it holds at boot too."
+
+        # (t4)
+        - name: (t4) WARP taken down (its drop-in removed, the kernel still holds 40000)
+          file:
+            path: "{{ freesocks_warp_sysctl_file }}"
+            state: absent
+        - name: (t4) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+        - name: (t4) let go
+          assert:
+            that:
+              - lookup('file', freesocks_router_sysctl_file) is not search('warp port')
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^net[.]ipv4[.]ip_local_reserved_ports = 10400-10499$')
+              - (lookup('file', _kernel_file) | from_json)['net.ipv4.ip_local_reserved_ports'] == '10400-10499'
+            success_msg: "the WARP port is let go once WARP no longer holds it."
+
+        # (t5)
+        - name: (t5) another list, and a node whose outgoing ports start below the range
+          copy:
+            dest: "{{ _kernel_file }}"
+            content: '{"net.ipv4.ip_local_reserved_ports": "8080,10400-10499,50000-50010", "net.ipv4.ip_local_port_range": "10000 64000"}'
+        - name: (t5) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+        - name: (t5) kept
+          assert:
+            that:
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^net[.]ipv4[.]ip_local_reserved_ports = 8080,10400-10499,50000-50010$')
+              - (lookup('file', _kernel_file) | from_json)['net.ipv4.ip_local_port_range'] == '10000 64000'
+            success_msg: "another list is kept; the port range is never touched."
+
+        # (t6)
+        - name: (t6) an ss that fails
+          copy:
+            dest: "{{ _ss_file }}"
+            content: "!fail\n"
+        - name: (t6) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+        - name: (t6) no claim
+          assert:
+            that:
+              - >-
+                _router_ports_scan == {'ok': false, 'free': []}
+            success_msg: "no claim when the listeners cannot be read."
+
+        # (t7)
+        - name: (t7) no drop-in yet, another's port inside the range
+          file:
+            path: "{{ freesocks_router_sysctl_file }}"
+            state: absent
+        - name: (t7) a kernel that holds 10450 back
+          copy:
+            dest: "{{ _kernel_file }}"
+            content: '{"net.ipv4.ip_local_reserved_ports": "10450"}'
+        - name: (t7) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+        - name: (t7) run with the range moved
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+          vars:
+            freesocks_router_port_min: 10500
+            freesocks_router_port_max: 10599
+        - name: (t7) the other's port named, and kept when the range moves
+          assert:
+            that:
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^# range[:] 10500-10599$')
+              - lookup('file', freesocks_router_sysctl_file) is not search('held back before')
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^net[.]ipv4[.]ip_local_reserved_ports = 10450,10500-10599$')
+            success_msg: "a port held back before the role came survives a range change."
+      always:
+        - name: Remove the fake host
+          file:
+            path: "{{ _dir }}"
+            state: absent
+
+    # (rep)
+    - name: Start the mock FCP
+      command: python3 {{ playbook_dir }}/mock_fcp.py {{ _port }}
+      async: 600
+      poll: 0
+
+    - name: Wait for the mock
+      uri:
+        url: "{{ _mock }}/__state"
+        status_code: 200
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+
+    - block:
+        - name: Create the install dir for the persisted revision
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: directory
+
+        - name: (rep) enroll and bootstrap
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/register_node.yml
+
+        - name: (rep1) report without a scan (no claim)
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (rep1) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (rep1) absent
+          assert:
+            that:
+              - _state.json.applied_reports[-1].routerPortsFree is none
+            success_msg: "no scan, no claim."
+
+        - name: (rep2) a scan (out of order, to show the report sorts)
+          set_fact:
+            _router_ports_scan: { ok: true, free: [10499, 10404, 10450] }
+        - name: (rep2) report
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (rep2) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (rep2) sorted JSON integers
+          assert:
+            that:
+              - _state.json.applied_reports[-1].routerPortsFree == [10404, 10450, 10499]
+              - _state.json.applied_reports[-1].routerPortsFree | map('type_debug') | unique | list == ['int']
+            success_msg: "routerPortsFree sent as sorted integers."
+
+        - name: (rep3) every port held
+          set_fact:
+            _router_ports_scan: { ok: true, free: [] }
+        - name: (rep3) report
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (rep3) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (rep3) an empty list is still sent
+          assert:
+            that:
+              - _state.json.applied_reports[-1].routerPortsFree == []
+            success_msg: "an empty claim is sent."
+
+        - name: (rep4) a scan that made no claim
+          set_fact:
+            _router_ports_scan: { ok: false, free: [] }
+        - name: (rep4) report
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (rep4) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (rep4) left out
+          assert:
+            that:
+              - _state.json.applied_reports[-1].routerPortsFree is none
+            success_msg: "no claim is left out."
+
+        - name: (rep5) malformed reports
+          uri:
+            url: "{{ _mock }}/api/v1/admin/servers/panel-a/nodes/by-name/amber-otter-cove/applied"
+            method: POST
+            headers: { Authorization: "Bearer {{ fcp_api_token }}" }
+            body_format: json
+            body: { appliedRevision: 1, nodeStarted: true, routerPortsFree: "{{ item }}" }
+            status_code: [400]
+            return_content: yes
+          loop:
+            - ["10400"]
+            - [0]
+            - [70000]
+            - "{{ range(1, 202) | list }}"
+          register: _bad
+        - name: (rep5) refused
+          assert:
+            that:
+              - _bad.results | map(attribute='json') | map(attribute='error') | map(attribute='code') | unique | list == ['validation']
+            success_msg: "a malformed routerPortsFree is refused."
+      always:
+        - name: Stop the mock
+          shell: "pkill -f '[m]ock_fcp.py {{ _port }}' || true"
+        - name: Remove the fake host
+          file:
+            path: "{{ _dir }}"
+            state: absent
+
+    # (s)
+    - name: (s) read the role's files
+      set_fact:
+        _defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
+        _main: "{{ lookup('file', playbook_dir ~ '/../tasks/main.yml') }}"
+        _wipe: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/wipe.yml') }}"
+        _applied: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/applied.yml') }}"
+    - name: (s) the defaults, the order, the boot order and the wipe
+      assert:
+        that:
+          - _defaults.freesocks_router_port_min == 10400
+          - _defaults.freesocks_router_port_max == 10499
+          - _defaults.freesocks_router_sysctl_file == '/etc/sysctl.d/63-freesocks-router.conf'
+          # Read after the WARP drop-in at boot: it sets the whole list.
+          - (_defaults.freesocks_router_sysctl_file | basename) > (_defaults.freesocks_warp_sysctl_file | basename)
+          - (_defaults.freesocks_router_sysctl_file | basename) > (_defaults.remnawave_front_sysctl_file | basename)
+          - "_main.index('include_tasks: setup/remnawave.yml') < _main.index('include_tasks: setup/router_ports.yml')"
+          - "_main.index('include_tasks: setup/warp.yml') < _main.index('include_tasks: setup/router_ports.yml')"
+          - "_main.index('include_tasks: setup/warp_absent.yml') < _main.index('include_tasks: setup/router_ports.yml')"
+          - "_main.index('include_tasks: setup/router_ports.yml') < _main.index('include_tasks: providers/fcp/applied.yml')"
+          - "'routerPortsFree' in _applied"
+          - "'name: Remove the router ports' in _wipe"
+          - "_wipe.index('name: Remove the router ports') < _wipe.index('freesocks_router_sysctl_file')"
+          - "_wipe.index('freesocks_router_sysctl_file') < _wipe.index('name: Tell FCP the machine is wiped')"
+        success_msg: "defaults, order, boot order and wipe in place."

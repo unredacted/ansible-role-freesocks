@@ -179,6 +179,14 @@
     - "{{ freesocks_warp_sysctl_file }}"
   become: yes
 
+# The drop-in that held FCP's router ports back (setup/router_ports.yml),
+# whatever else this node ran. The kernel keeps them back until the next boot.
+- name: Remove the router ports' sysctl drop-in
+  file:
+    path: "{{ freesocks_router_sysctl_file }}"
+    state: absent
+  become: yes
+
 # Caddy itself (the package, the caddy user, its home with the ACME account
 # and certificates) is left, as caddy_absent.yml leaves it, and so is nginx
 # (the package, its ACME state); a later deploy
