@@ -16,10 +16,13 @@ applied report).
       inbounds, which FCP counts as taken before it reads any report).
 
   router_reserved_ports(current, lo, hi, own='', warp='')
-      {value, covered, warp}: what the role's drop-in sets
+      {value, covered, warp, kept}: what the role's drop-in sets
       net.ipv4.ip_local_reserved_ports to. The kernel's list as it is now
-      (`current`, as `sysctl -n` prints it), less the range the drop-in held
-      back last time (`own`, the drop-in's text), less the WARP proxy port it
+      (`current`, as `sysctl -n` prints it), less the ports of the range the
+      drop-in held back last time (`own`, the drop-in's text: `# range: A-B`)
+      that the role added itself (not those it names as `# held back before
+      the role came: ...`, so a range that changes never lets go of another's
+      reservation), less the WARP proxy port it
       carried for the WARP drop-in when that drop-in no longer holds it
       (`warp`, the WARP drop-in's text: it names the port as the role's
       `# port: N`), then lo..hi. Worked on as sets of ports, so the kernel
@@ -28,6 +31,9 @@ applied report).
       `covered`: the kernel holds all of lo..hi back already. `warp`: that
       WARP port, which this drop-in names (`# warp port: N`) so a later run
       lets it go once WARP is taken down or moves; None when WARP holds none.
+      `kept`: the ports of lo..hi held back by someone else (before the role
+      came, or recorded so last time), as ranges ('' when none), which the
+      drop-in names so a later run never lets them go.
 
 Why the router's drop-in carries the WARP port: both drop-ins set the same
 key, the one read last at boot wins (63 after 62), so it must hold the WARP
@@ -42,6 +48,7 @@ _ITEM = re.compile(r"^([0-9]+)(?:-([0-9]+))?$")
 _PORT = re.compile(r"^[0-9]+$")
 _OWN = re.compile(r"(?m)^# range: ([0-9]+)-([0-9]+) *$")
 _CARRIED = re.compile(r"(?m)^# warp port: ([0-9]+) *$")
+_KEPT = re.compile(r"(?m)^# held back before the role came: ([0-9,-]+) *$")
 _WARP_OWNED = re.compile(r"(?m)^# port: ([0-9]+) *$")
 
 
@@ -110,7 +117,9 @@ def router_reserved_ports(current, lo, hi, own="", warp=""):
     keep = set(now)
     m = _OWN.search(str(own or ""))
     if m:
-        keep -= set(range(int(m.group(1)), int(m.group(2)) + 1))
+        k = _KEPT.search(str(own or ""))
+        others = _ports(k.group(1)) if k else set()
+        keep -= set(range(int(m.group(1)), int(m.group(2)) + 1)) - others
     w = _WARP_OWNED.search(str(warp or ""))
     warp_now = int(w.group(1)) if w else None
     c = _CARRIED.search(str(own or ""))
@@ -118,7 +127,12 @@ def router_reserved_ports(current, lo, hi, own="", warp=""):
         keep.discard(int(c.group(1)))
     if warp_now is not None:
         keep.add(warp_now)
-    return {"value": _ranges(keep | want), "covered": want <= now, "warp": warp_now}
+    return {
+        "value": _ranges(keep | want),
+        "covered": want <= now,
+        "warp": warp_now,
+        "kept": _ranges(keep & want),
+    }
 
 
 class FilterModule(object):

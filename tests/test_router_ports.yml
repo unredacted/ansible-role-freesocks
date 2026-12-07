@@ -9,7 +9,8 @@
 #       (a header) is no claim (ok false);
 #   (r) the reservation, as sets of ports: an empty kernel list, another
 #       list kept, the earlier range not doubled, the kernel's merged ranges
-#       kept, covered, the WARP port carried while the WARP drop-in holds it
+#       kept, covered, a port of the range held back before the role came
+#       named and kept when the range moves, the WARP port carried while the WARP drop-in holds it
 #       as the role's and let go once it does not (taken down, moved), a WARP
 #       port held back before the role came never carried, a list that
 #       cannot be read refused;
@@ -18,7 +19,9 @@
 #       read; (t2) again: nothing written or applied; (t3) a WARP drop-in
 #       that holds 40000: carried; (t4) WARP taken down: let go; (t5) another
 #       list (and the front's port range below the router range) kept;
-#       (t6) an `ss` that fails: no claim;
+#       (t6) an `ss` that fails: no claim; (t7) a port of the range held
+#       back before the role came: named in the drop-in, kept when the range
+#       moves;
 #   (rep) the report against tests/mock_fcp.py: `routerPortsFree` sent as
 #       sorted JSON integers (an empty list too), left out when the scan made
 #       no claim; the mock refuses a malformed one as FCP does;
@@ -126,43 +129,54 @@
       vars:
         _own: "# range: 10400-10499\n"
         _own_warp: "# range: 10400-10499\n# warp port: 40000\n"
+        _own_kept: "# range: 10400-10499\n# held back before the role came: 10450\n"
         _warp_owned: "# port: 40000\nnet.ipv4.ip_local_reserved_ports = 40000\n"
         _warp_moved: "# port: 40001\nnet.ipv4.ip_local_reserved_ports = 40001\n"
         _warp_foreign: "# held back before the role came: 40000\nnet.ipv4.ip_local_reserved_ports = 40000\n"
       assert:
         that:
           - >-
-            ('' | router_reserved_ports(10400, 10499)) == {'value': '10400-10499', 'covered': false, 'warp': none}
+            ('' | router_reserved_ports(10400, 10499)) == {'value': '10400-10499', 'covered': false, 'warp': none, 'kept': ''}
           # Another list kept, in order, the range added.
           - >-
-            ('5000,30000-30010' | router_reserved_ports(10400, 10499)) == {'value': '5000,10400-10499,30000-30010', 'covered': false, 'warp': none}
+            ('5000,30000-30010' | router_reserved_ports(10400, 10499)) == {'value': '5000,10400-10499,30000-30010', 'covered': false, 'warp': none, 'kept': ''}
           # Tabs, as fake sysctl and some kernels print a list.
           - (_tabbed | router_reserved_ports(10400, 10499)).value == '5000,10400-10499,40000'
           # An earlier run's range: not doubled, covered.
           - >-
-            ('10400-10499' | router_reserved_ports(10400, 10499, _own)) == {'value': '10400-10499', 'covered': true, 'warp': none}
+            ('10400-10499' | router_reserved_ports(10400, 10499, _own)) == {'value': '10400-10499', 'covered': true, 'warp': none, 'kept': ''}
           # The kernel merged another entry into the range: kept.
           - >-
-            ('10400-10500' | router_reserved_ports(10400, 10499, _own)) == {'value': '10400-10500', 'covered': true, 'warp': none}
+            ('10400-10500' | router_reserved_ports(10400, 10499, _own)) == {'value': '10400-10500', 'covered': true, 'warp': none, 'kept': ''}
           - >-
-            ('10000-20000' | router_reserved_ports(10400, 10499)) == {'value': '10000-20000', 'covered': true, 'warp': none}
+            ('10000-20000' | router_reserved_ports(10400, 10499)) == {'value': '10000-20000', 'covered': true, 'warp': none, 'kept': '10400-10499'}
           # The WARP drop-in holds 40000 as the role's: carried.
           - >-
-            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own, _warp_owned)) == {'value': '10400-10499,40000', 'covered': true, 'warp': 40000}
+            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own, _warp_owned)) == {'value': '10400-10499,40000', 'covered': true, 'warp': 40000, 'kept': ''}
           # Carried even when the kernel lost it (the drop-in sets the list at boot).
           - >-
-            ('10400-10499' | router_reserved_ports(10400, 10499, _own, _warp_owned)) == {'value': '10400-10499,40000', 'covered': true, 'warp': 40000}
+            ('10400-10499' | router_reserved_ports(10400, 10499, _own, _warp_owned)) == {'value': '10400-10499,40000', 'covered': true, 'warp': 40000, 'kept': ''}
           # WARP taken down (its drop-in gone): the port carried before is let go.
           - >-
-            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own_warp, '')) == {'value': '10400-10499', 'covered': true, 'warp': none}
+            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own_warp, '')) == {'value': '10400-10499', 'covered': true, 'warp': none, 'kept': ''}
           # WARP moved to 40001: 40000 let go, 40001 carried.
           - >-
-            ('10400-10499,40000-40001' | router_reserved_ports(10400, 10499, _own_warp, _warp_moved)) == {'value': '10400-10499,40001', 'covered': true, 'warp': 40001}
+            ('10400-10499,40000-40001' | router_reserved_ports(10400, 10499, _own_warp, _warp_moved)) == {'value': '10400-10499,40001', 'covered': true, 'warp': 40001, 'kept': ''}
           # A WARP port held back before the role came: kept as another's, never carried.
           - >-
-            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own, _warp_foreign)) == {'value': '10400-10499,40000', 'covered': true, 'warp': none}
+            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own, _warp_foreign)) == {'value': '10400-10499,40000', 'covered': true, 'warp': none, 'kept': ''}
           - >-
-            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own_warp, _warp_foreign)) == {'value': '10400-10499', 'covered': true, 'warp': none}
+            ('10400-10499,40000' | router_reserved_ports(10400, 10499, _own_warp, _warp_foreign)) == {'value': '10400-10499', 'covered': true, 'warp': none, 'kept': ''}
+          # A port of the range held back before the role came: named, never let go.
+          - >-
+            ('10450' | router_reserved_ports(10400, 10499)) == {'value': '10400-10499', 'covered': false, 'warp': none, 'kept': '10450'}
+          - >-
+            ('10400-10499' | router_reserved_ports(10400, 10499, _own_kept)) == {'value': '10400-10499', 'covered': true, 'warp': none, 'kept': '10450'}
+          # The range moves: the role's own ports let go, the other's kept.
+          - >-
+            ('10400-10499' | router_reserved_ports(10500, 10599, _own_kept)) == {'value': '10450,10500-10599', 'covered': false, 'warp': none, 'kept': ''}
+          - >-
+            ('10400-10499' | router_reserved_ports(10500, 10599, _own)) == {'value': '10500-10599', 'covered': false, 'warp': none, 'kept': ''}
         success_msg: "kept, merged, carried and let go as they should be."
 
     - name: (r) a list that cannot be read
@@ -299,6 +313,34 @@
               - >-
                 _router_ports_scan == {'ok': false, 'free': []}
             success_msg: "no claim when the listeners cannot be read."
+
+        # (t7)
+        - name: (t7) no drop-in yet, another's port inside the range
+          file:
+            path: "{{ freesocks_router_sysctl_file }}"
+            state: absent
+        - name: (t7) a kernel that holds 10450 back
+          copy:
+            dest: "{{ _kernel_file }}"
+            content: '{"net.ipv4.ip_local_reserved_ports": "10450"}'
+        - name: (t7) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+        - name: (t7) run with the range moved
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/router_ports.yml
+          vars:
+            freesocks_router_port_min: 10500
+            freesocks_router_port_max: 10599
+        - name: (t7) the other's port named, and kept when the range moves
+          assert:
+            that:
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^# range[:] 10500-10599$')
+              - lookup('file', freesocks_router_sysctl_file) is not search('held back before')
+              - lookup('file', freesocks_router_sysctl_file) is search('(?m)^net[.]ipv4[.]ip_local_reserved_ports = 10450,10500-10599$')
+            success_msg: "a port held back before the role came survives a range change."
       always:
         - name: Remove the fake host
           file:

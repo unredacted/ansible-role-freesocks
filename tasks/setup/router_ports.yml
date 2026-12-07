@@ -15,8 +15,9 @@
 #    router port as its source port. Most nodes hand out outgoing ports from
 #    15000 (the front) or 32768 (the kernel's default), above the range, but
 #    nothing guarantees it. The role's drop-in (freesocks_router_sysctl_file):
-#    the kernel's list as it is, less the range an earlier run held back
-#    itself, plus the range; it also carries the WARP proxy port while the
+#    the kernel's list as it is, less the ports of the range an earlier run
+#    held back itself (never those held back before the role came, which the
+#    drop-in names), plus the range; it also carries the WARP proxy port while the
 #    WARP drop-in holds it as the role's, since the drop-in read last at boot
 #    sets the whole list (filter_plugins/router_ports.py). Written last in a
 #    run (after setup/warp_port_hold.yml) and read last at boot (63 > 62).
@@ -62,6 +63,9 @@
       # Managed by ansible-role-freesocks: FCP's cover-site router ports, held
       # back from the kernel's outgoing ports. Edits here are overwritten.
       # range: {{ freesocks_router_port_min | int }}-{{ freesocks_router_port_max | int }}
+      {% if _router_reserved.kept | length > 0 %}
+      # held back before the role came: {{ _router_reserved.kept }}
+      {% endif %}
       {% if _router_reserved.warp is not none %}
       # warp port: {{ _router_reserved.warp | int }}
       {% endif %}
