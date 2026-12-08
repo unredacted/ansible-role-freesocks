@@ -19,7 +19,8 @@
 #       deploy) stops with one plain sentence that holds no code, and leaves
 #       the persisted file alone; a malformed code is not even sent;
 #   (f) a later run with neither code nor token takes the persisted one
-#       (providers/fcp/enroll_state.yml); a damaged file is ignored;
+#       (providers/fcp/enroll_state.yml), with the optional ACME email and
+#       public address unless the run names its own; a damaged file is ignored;
 #   (g) STRUCTURAL: tests/no_log_guard.py finds no task of the role that holds
 #       the code or a token without no_log, and catches every bad task of
 #       tests/no_log_guard_bad.yml (and none of the fine ones);
@@ -235,6 +236,8 @@
             fcp_api_url: ""
             node_name: ""
             fcp_remnawave_panel_slug: "remnawave-primary"
+            remnawave_caddy_email: ""
+            node_public_address: ""
           no_log: true
 
         - name: (f) read the kept token
@@ -250,6 +253,68 @@
               - fcp_remnawave_panel_slug == 'panel-a'
               - node_name == 'calm-river-delta'
             success_msg: "(f) a later run on the machine uses the kept token."
+
+        - name: (f) node b had no optional settings, so none are made up
+          assert:
+            that:
+              - remnawave_caddy_email == ''
+              - node_public_address == ''
+            success_msg: "(f) absent optional settings stay absent."
+
+        - name: (f) a kept enrollment with both optional settings
+          copy:
+            content: >-
+              {{ {'enrollStateVersion': 1, 'codeSha256': 'a' * 64,
+                  'vars': {'fcp_api_url': _mock, 'fcp_api_token': 'fsv1_enrolled_node_f',
+                           'fcp_remnawave_panel_slug': 'panel-a', 'node_mode': 'freedom-ws',
+                           'node_name': 'quiet-falcon-nest',
+                           'remnawave_caddy_email': 'ops@example.org',
+                           'node_public_address': '203.0.113.7'}} | to_nice_json }}
+            dest: "{{ fcp_enroll_state_file }}"
+            mode: '0600'
+          no_log: true
+
+        - name: (f) a later run, no code, no token, no settings given
+          set_fact:
+            fcp_api_token: ""
+            node_name: ""
+            remnawave_caddy_email: ""
+            node_public_address: ""
+          no_log: true
+
+        - name: (f) read the kept enrollment
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/enroll_state.yml
+
+        - name: (f) the kept ACME email and public address come back
+          assert:
+            that:
+              - fcp_api_token == 'fsv1_enrolled_node_f'
+              - node_name == 'quiet-falcon-nest'
+              - remnawave_caddy_email == 'ops@example.org'
+              - node_public_address == '203.0.113.7'
+            success_msg: "(f) a later run gets the optional settings FCP gave."
+
+        - name: (f) a later run that names its own settings
+          set_fact:
+            fcp_api_token: ""
+            remnawave_caddy_email: "admin@example.net"
+            node_public_address: "198.51.100.9"
+          no_log: true
+
+        - name: (f) read the kept enrollment again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/enroll_state.yml
+
+        - name: (f) settings given on the run win over the kept ones
+          assert:
+            that:
+              - fcp_api_token == 'fsv1_enrolled_node_f'
+              - remnawave_caddy_email == 'admin@example.net'
+              - node_public_address == '198.51.100.9'
+            success_msg: "(f) a value given on the run wins."
 
         - name: (f) damage the file
           copy:

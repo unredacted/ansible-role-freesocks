@@ -57,7 +57,7 @@ Running the same command again, after a run that stopped, is fine: FCP answers t
 | too many tries (429)   | Run it again after the wait the message names                        |
 | not set up (503)       | FCP has no enrollment set up: ask its admin, or use With Ansible     |
 
-Later runs on the machine need no code: the kept token is used.
+Later runs on the machine need no code: the kept token is used, with the ACME email and public address FCP gave with the code (a value passed with `-e` wins).
 
 ```sh
 ansible-playbook -i localhost, -c local /path/to/ansible-role-freesocks-<version>/local-run.yml -e operation_mode=update
@@ -447,7 +447,7 @@ The one-line installer's part: `test_enroll.yml` runs the enrollment against the
 - the optional email and address absent;
 - the same code again (409 used) going on with the kept token;
 - each refusal (used elsewhere, unknown, expired, a newer contract, rate limited, not set up, unreachable, malformed, not a deploy) stopping with one sentence that holds no code and writing nothing;
-- a later run taking the kept token, and a damaged file ignored;
+- a later run taking the kept token and the kept optional settings (a value given on the run wins), and a damaged file ignored;
 - the `no_log` guard (`tests/no_log_guard.py`) over the role, and over `tests/no_log_guard_bad.yml`, whose every bad task it must catch;
 - the output of a run, a rerun and a refusal at `-vvv` holding neither the code nor the token.
 
