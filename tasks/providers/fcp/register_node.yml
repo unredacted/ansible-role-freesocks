@@ -167,15 +167,23 @@
     _fcp_refusal: "{{ (_fcp_boot.json.error.code if (_fcp_boot.json is defined and _fcp_boot.json.error is defined) else '') }}"
   when: _fcp_boot.status | default(0) != 200
 
+# ONE expression for the whole mapping: ansible-core 2.14 (Debian 12's, where
+# the one-line installer runs the role) templates each leaf of a nested
+# set_fact to a string, so a leaf `none` would arrive as '' and an int as a
+# string; a single expression keeps None, ints and mappings on 2.14 and 2.19.
 - name: Keep the machine configuration and the secret as facts
   set_fact:
-    _fcp_bootstrap:
-      machineRevision: "{{ _fcp_boot.json.machineRevision | int }}"
-      nodePort: "{{ _fcp_boot.json.node.port | int }}"
-      ingress: "{{ _fcp_boot.json.ingress }}"
-      origin: "{{ _fcp_boot.json.origin }}"
-      firewall: "{{ _fcp_boot.json.firewall.ports if (_fcp_boot.json.firewall is defined and _fcp_boot.json.firewall is mapping) else none }}"
-      egress: "{{ _fcp_boot.json.egress if (_fcp_boot.json.egress is defined and _fcp_boot.json.egress is mapping) else none }}"
+    _fcp_bootstrap: >-
+      {{ {
+           'machineRevision': _fcp_boot.json.machineRevision | int,
+           'nodePort': _fcp_boot.json.node.port | int,
+           'ingress': _fcp_boot.json.ingress,
+           'origin': _fcp_boot.json.origin,
+           'firewall': (_fcp_boot.json.firewall.ports
+                        if (_fcp_boot.json.firewall is defined and _fcp_boot.json.firewall is mapping) else none),
+           'egress': (_fcp_boot.json.egress
+                      if (_fcp_boot.json.egress is defined and _fcp_boot.json.egress is mapping) else none),
+         } }}
     remnawave_panel_secret_key: "{{ _fcp_boot.json.secretKey }}"
     cacheable: false
   no_log: true

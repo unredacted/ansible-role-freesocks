@@ -1,0 +1,142 @@
+---
+# tests/test_release_layout.yml
+#
+# Offline test of the release tarball's layout (FCP docs/servers.md
+# "Installing a node with one line", README "Releases"): scripts/build-release.py
+# builds it from this checkout WITHOUT the vendored collections (no network
+# here; CI's release-layout job builds the full one), and
+# scripts/check-release.py checks it against the contract:
+#   (a) the asset name, its .sha256, one top directory
+#       ansible-role-freesocks-<version>/ with local-run.yml at its root and
+#       the role there, RELEASE.json, nothing of tests/CI/tooling;
+#   (b) the same tree builds the same bytes twice (a tag can be rebuilt and
+#       compared);
+#   (c) a version that is not 2.x.y is refused;
+#   (d) the checker catches a tarball that breaks the contract (two top
+#       directories, a missing local-run.yml, a wrong .sha256).
+#
+# Run: ansible-playbook tests/test_release_layout.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _dir: "{{ playbook_dir }}/.release"
+    _root: "{{ playbook_dir }}/.."
+    _py: "{{ ansible_playbook_python }}"
+    _asset: ansible-role-freesocks-2.99.0.tar.gz
+  tasks:
+    - block:
+        - name: Start from a clean scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: absent
+
+        - name: (a) (b) build twice
+          command:
+            argv: ["{{ _py }}", "{{ _root }}/scripts/build-release.py", "2.99.0", "--skip-collections",
+                   "--allow-dirty", "--out", "{{ _dir }}/{{ item }}"]
+          environment:
+            SOURCE_DATE_EPOCH: "1767225600"
+          loop: [one, two]
+          changed_when: true
+
+        - name: (a) check the layout
+          command:
+            argv: ["{{ _py }}", "{{ _root }}/scripts/check-release.py", "{{ _dir }}/one/{{ _asset }}",
+                   "--version", "2.99.0", "--skip-collections"]
+          register: _check
+          changed_when: false
+          failed_when: false
+
+        - name: (a) read the tarball's entries
+          command:
+            argv: ["{{ _py }}", "-c", "import sys, tarfile; print('\\n'.join(m.name for m in tarfile.open(sys.argv[1]).getmembers()))",
+                   "{{ _dir }}/one/{{ _asset }}"]
+          register: _list
+          changed_when: false
+
+        - name: (b) hash both builds
+          stat:
+            path: "{{ _dir }}/{{ item }}/{{ _asset }}"
+            checksum_algorithm: sha256
+          loop: [one, two]
+          register: _sums
+
+        - name: (a) (b) the layout is the contract's, and the build reproducible
+          assert:
+            that:
+              - _check.rc == 0
+              - _check.stdout is search('0 problem')
+              - _list.stdout_lines | map('regex_replace', '/.*$', '') | unique | list == ['ansible-role-freesocks-2.99.0']
+              - "'ansible-role-freesocks-2.99.0/local-run.yml' in _list.stdout_lines"
+              - "'ansible-role-freesocks-2.99.0/tasks/providers/fcp/enroll.yml' in _list.stdout_lines"
+              - _list.stdout_lines | select('search', '/tests/|/[.]github/|/scripts/') | list | length == 0
+              - _sums.results[0].stat.checksum == _sums.results[1].stat.checksum
+              - lookup('file', _dir ~ '/one/' ~ _asset ~ '.sha256') == _sums.results[0].stat.checksum ~ '  ' ~ _asset
+            fail_msg: "{{ _check.stdout }}"
+            success_msg: "(a) one top dir, local-run.yml at its root, the .sha256 matches; (b) two builds, one SHA-256."
+
+        - name: (c) a version that is not 2.x.y
+          command:
+            argv: ["{{ _py }}", "{{ _root }}/scripts/build-release.py", "v2.1.0", "--skip-collections",
+                   "--allow-dirty", "--out", "{{ _dir }}/bad"]
+          register: _badver
+          changed_when: false
+          failed_when: false
+
+        - name: (c) is refused
+          assert:
+            that:
+              - _badver.rc != 0
+              - _badver.stderr is search('version must be 2.x.y')
+            success_msg: "(c) the version is the tag without its v, 2.x.y."
+
+        # (d) tarballs that break the contract, made by hand
+        - name: (d) make broken tarballs
+          command:
+            argv:
+              - "{{ _py }}"
+              - "-c"
+              - |
+                import hashlib, io, os, sys, tarfile
+                out = sys.argv[1]
+                def make(name, members, good_sum=True):
+                    os.makedirs(out + "/" + name, exist_ok=True)
+                    path = out + "/" + name + "/ansible-role-freesocks-2.99.0.tar.gz"
+                    with tarfile.open(path, "w:gz") as t:
+                        for m in members:
+                            info = tarfile.TarInfo(m)
+                            body = b"x"
+                            info.size = len(body)
+                            t.addfile(info, io.BytesIO(body))
+                    h = hashlib.sha256(open(path, "rb").read()).hexdigest() if good_sum else "0" * 64
+                    open(path + ".sha256", "w").write(h + "  ansible-role-freesocks-2.99.0.tar.gz\n")
+                top = "ansible-role-freesocks-2.99.0/"
+                make("twotops", [top + "local-run.yml", "other-dir/local-run.yml"])
+                make("nolocalrun", [top + "tasks/main.yml"])
+                make("badsum", [top + "local-run.yml"], good_sum=False)
+              - "{{ _dir }}/broken"
+          changed_when: true
+
+        - name: (d) check them
+          command:
+            argv: ["{{ _py }}", "{{ _root }}/scripts/check-release.py",
+                   "{{ _dir }}/broken/{{ item }}/{{ _asset }}", "--skip-collections"]
+          loop: [twotops, nolocalrun, badsum]
+          register: _broken
+          changed_when: false
+          failed_when: false
+
+        - name: (d) each is caught
+          assert:
+            that:
+              - _broken.results | map(attribute='rc') | list == [1, 1, 1]
+              - _broken.results[0].stdout is search('outside the top directory')
+              - _broken.results[1].stdout is search('local-run.yml is missing')
+              - _broken.results[2].stdout is search('[.]sha256 says')
+            success_msg: "(d) a second top directory, no local-run.yml and a wrong .sha256 are caught."
+      always:
+        - name: Remove the scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: absent

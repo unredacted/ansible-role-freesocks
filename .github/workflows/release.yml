@@ -1,0 +1,95 @@
+name: Release
+
+# A tag v2.x.y publishes the node role's release: the tarball FCP's one-line
+# node installer downloads (README "Releases"), and its .sha256. FCP pins the
+# version and that SHA-256 (src/shared/nodeRoleRelease.ts); the build is
+# reproducible, so anyone can rebuild a tag and compare.
+on:
+  push:
+    tags: ['v2.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read the version from the tag
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$tag" | grep -Eq '^v2\.[0-9]+\.[0-9]+$'; then
+            echo "::error::A release tag is v2.x.y (got $tag)"; exit 1
+          fi
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - name: Build the tarball
+        run: python3 scripts/build-release.py "${{ steps.version.outputs.version }}" --out dist
+      - name: Check its layout
+        run: python3 scripts/check-release.py "dist/ansible-role-freesocks-${{ steps.version.outputs.version }}.tar.gz" --version "${{ steps.version.outputs.version }}"
+      - name: Check the build is reproducible
+        run: |
+          python3 scripts/build-release.py "${{ steps.version.outputs.version }}" --out dist-again
+          cmp dist/*.tar.gz dist-again/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  # The tarball on the ansible-core each Debian ships, as the installer runs it.
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        debian: [bookworm, trixie]
+    container: debian:${{ matrix.debian }}
+    steps:
+      - name: Install what the installer installs
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            ansible-core ca-certificates curl tar python3
+          ansible --version | head -1
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Run local-run.yml from the tarball against the mock FCP
+        run: tests/release_smoke.sh "dist/ansible-role-freesocks-${{ needs.build.outputs.version }}.tar.gz"
+
+  publish:
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          sha="$(cut -d' ' -f1 "dist/ansible-role-freesocks-${VERSION}.tar.gz.sha256")"
+          gh release create "v${VERSION}" --verify-tag \
+            --title "v${VERSION}" \
+            --notes "Node role ${VERSION}. The one-line node installer pins version ${VERSION} and SHA-256 ${sha}." \
+            "dist/ansible-role-freesocks-${VERSION}.tar.gz" \
+            "dist/ansible-role-freesocks-${VERSION}.tar.gz.sha256"

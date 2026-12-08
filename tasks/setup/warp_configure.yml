@@ -197,9 +197,11 @@
 
 - name: Note what the applied report says
   set_fact:
-    _warp_report:
-      ready: "{{ (_warp_trace.stdout | default('')) is search(_warp_re_trace, multiline=true) }}"
-      port: "{{ _warp_port | int }}"
+    # One expression: the port stays an int on ansible-core 2.14 too (a
+    # nested leaf would reach FCP as a string, which it refuses).
+    _warp_report: >-
+      {{ {'ready': (_warp_trace.stdout | default('')) is search(_warp_re_trace, multiline=true),
+          'port': _warp_port | int} }}
 
 - name: Note a proxy that is not ready
   debug:

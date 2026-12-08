@@ -31,9 +31,14 @@
 
 - name: Keep what FCP said
   set_fact:
-    _takeover_fcp:
-      checked: true
-      status: "{{ _takeover_view_answer.status | default(-1) | int }}"
-      code: "{{ ((_takeover_view_answer.json | default({})).error | default({})).code | default('') }}"
-      message: "{{ ((_takeover_view_answer.json | default({})).error | default({})).message | default(_takeover_view_answer.msg | default('')) }}"
-      view: "{{ _takeover_view_answer.json if (_takeover_view_answer.status | default(0) == 200) else none }}"
+    # One expression (see register_node.yml): status stays an int and view
+    # None on 2.14 too.
+    _takeover_fcp: >-
+      {{ {
+           'checked': true,
+           'status': _takeover_view_answer.status | default(-1) | int,
+           'code': ((_takeover_view_answer.json | default({})).error | default({})).code | default(''),
+           'message': ((_takeover_view_answer.json | default({})).error | default({})).message
+                      | default(_takeover_view_answer.msg | default('')),
+           'view': (_takeover_view_answer.json if (_takeover_view_answer.status | default(0) == 200) else none),
+         } }}

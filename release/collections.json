@@ -1,0 +1,15 @@
+{
+  "_comment": "The collections vendored into a release tarball (scripts/build-release.py), each pinned by version and by the SHA-256 of its Galaxy artifact. community.docker stays on 3.x: 4.x needs ansible-core 2.15, and Debian 12 ships 2.14.",
+  "collections": [
+    {
+      "name": "community.docker",
+      "version": "3.13.10",
+      "sha256": "c9b1d6add7af4bd7c22f056534ce502cbd8575a1783cc07ff62d481e7fbb4d02"
+    },
+    {
+      "name": "community.library_inventory_filtering_v1",
+      "version": "1.1.5",
+      "sha256": "cbb9e86c5b1720df21e940cedcd2f3e1226c38262623e090a883712610733851"
+    }
+  ]
+}

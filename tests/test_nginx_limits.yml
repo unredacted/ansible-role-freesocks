@@ -31,7 +31,7 @@
     - name: Load the role (for its filters)
       import_role:
         name: ansible-role-freesocks
-        tasks_from: takeover/guard.yml
+        tasks_from: main.yml
       when: false
 
     - name: (a)-(d) assert the sizing
@@ -73,9 +73,10 @@
     - name: (e) assert the drop-in is read before the sizing, and both use the filter
       assert:
         that:
-          - _read > 0
-          - _read < _size
-          - _size < _unit
+          # | int: ansible-core 2.14 keeps a templated number a string.
+          - _read | int > 0
+          - _read | int < _size | int
+          - _size | int < _unit | int
           - _nginx_tasks is search('nginx_limits[(]_nr_open[.]stdout')
           - _nginx_tasks is search('nginx_worker_connections. "[{][{] _nginx_limits[.]connections [}][}]"')
           - _preview_tasks is search('[|] nginx_limits[(]')

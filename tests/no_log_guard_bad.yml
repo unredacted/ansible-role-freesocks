@@ -1,0 +1,72 @@
+---
+# tests/no_log_guard_bad.yml - NOT a playbook: a task list tests/test_enroll.yml
+# runs tests/no_log_guard.py on, to prove the guard catches each way a task
+# can put the enrollment code or a token in the output. Each task named
+# "BAD ..." must be reported, each "FINE ..." must not.
+
+- name: BAD a call with the token's headers and no no_log
+  uri:
+    url: "https://fcp.example.org/x"
+    headers: "{{ _fcp_headers }}"
+
+- name: BAD a debug of the token, no_log or not
+  debug:
+    msg: "{{ fcp_api_token | length }}"
+  no_log: true
+
+- name: BAD setting the token without no_log
+  set_fact:
+    fcp_api_token: "fsv1_example"
+
+- name: BAD registering the exchange without no_log
+  uri:
+    url: "https://fcp.example.org/api/v1/node-enroll/exchange"
+  register: _fcp_enroll_exchange
+
+- name: BAD an assert message that templates the code
+  assert:
+    that:
+      - fcp_enroll_code | length > 0
+    fail_msg: "bad code {{ fcp_enroll_code }}"
+
+- name: BAD a templated no_log is not a literal
+  copy:
+    content: "{{ fcp_api_token }}"
+    dest: /tmp/example
+  no_log: "{{ true }}"
+
+- name: A block without no_log
+  block:
+    - name: BAD a child that writes the code
+      copy:
+        content: "{{ fcp_enroll_code }}"
+        dest: /tmp/example
+
+- name: A block with no_log
+  no_log: true
+  block:
+    - name: FINE a child covered by its block
+      copy:
+        content: "{{ fcp_api_token }}"
+        dest: /tmp/example
+
+- name: FINE an assert whose condition names the token
+  assert:
+    that:
+      - fcp_api_token | length > 0
+    fail_msg: "fcp_api_token is required (its name in a message is text)"
+
+- name: FINE a when that names the code
+  debug:
+    msg: "enrolling"
+  when: fcp_enroll_code | length > 0
+
+- name: FINE a call that holds the token with no_log
+  uri:
+    url: "https://fcp.example.org/x"
+    headers: "{{ _fcp_headers }}"
+  no_log: true
+
+- name: FINE a fingerprint of the code is not the code
+  debug:
+    msg: "{{ _fcp_enroll_code_sha256 | length }}"

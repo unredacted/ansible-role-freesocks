@@ -12,6 +12,9 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
   POST   /api/v1/admin/servers/{slug}/nodes/by-name/{name}/wiped      the wipe ack
   DELETE /api/v1/admin/servers/{slug}/nodes/by-name/{name}            retirement request
   GET    /api/v1/admin/status                                          the status gate
+  POST   /api/v1/node-enroll/exchange {code}                           the one-line
+                                                                       installer's code
+                                                                       for a token (public)
   GET    /__state                                                      test hook
   POST   /__mint {token, scopes, boundary?}                            test hook
   POST   /__scenario {name: ...}                                       test hook: what
@@ -32,6 +35,13 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
                                                                        provisions WARP egress
                                                                        (Freedom nodes' bootstrap
                                                                        answers carry egress.warp)
+  POST   /__enroll_code {code, slug, mode, name, acmeEmail?,             test hook: an admin
+                publicAddress?, state?, token?, extraVars?,            made an enrollment
+                contractVersion?}                                      code (state: waiting
+                                                                       default, used,
+                                                                       expired); its token is
+                                                                       minted register-only,
+                                                                       bounded to slug + name
   POST   /__adopt {slug, name, mode, publicV4, managementAddress,          test hook: an ADOPTED
                 port, machineName, originHostname?, takeover?}                       node (a machine no role
                                                                        run set up); takeover:
@@ -96,6 +106,17 @@ node at machine_applied), `old_fcp` (no `firewall` in the view or the bootstrap
 answer, as before the firewall acknowledgement). The secret is only ever in
 the bootstrap answer.
 
+The enrollment exchange (FCP docs/servers.md "Installing a node with one
+line") reads the code as FCP does (case, spaces and hyphens do not matter, I
+and L read as 1, O as 0, the FSE prefix optional) and checks unknown (404),
+used (409), expired (410) in that order; a 200 marks the code used and answers
+`{enrollContractVersion, vars}` with `Cache-Control: no-store`, the optional
+keys absent when the code does not carry them. Scenarios `enroll_rate_limited`
+(429 `rate_limit.exceeded` with `details.retryAfterMs`) and
+`enroll_unavailable` (503 `node_enroll.unavailable`) answer every exchange.
+Exchanges are counted in `enroll_exchanges`; the code itself is never kept in
+the request log.
+
 Run:  python3 tests/mock_fcp.py [port]     (default 8811)
 """
 
@@ -138,7 +159,22 @@ STATE = {
     "egress": None,  # {"port": 40000} while the backend provisions WARP egress
     "confirmations": [],  # [{id, name, port, protocol}]
     "put_bodies": [],  # [{name, machineName}] (what each enrollment PUT carried)
+    "enroll_codes": {},  # normalized code -> {state, vars, contractVersion}
+    "enroll_exchanges": 0,
 }
+
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _enroll_norm(code):
+    """FCP's forgiving reading of an enrollment code, or None."""
+    s = "".join(ch for ch in str(code).upper() if ch not in " -\t")
+    if len(s) == 11 and s.startswith("FSE"):
+        s = s[3:]
+    s = s.translate(str.maketrans({"I": "1", "L": "1", "O": "0"}))
+    if len(s) != 8 or any(ch not in CROCKFORD for ch in s):
+        return None
+    return s
 
 
 def _key(slug, name):
@@ -295,8 +331,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _error(self, status, code, message):
-        self._send(status, {"error": {"code": code, "message": message}})
+    def _error(self, status, code, message, details=None):
+        err = {"code": code, "message": message}
+        if details is not None:
+            err["details"] = details
+        self._send(status, {"error": err})
 
     def _body(self):
         n = int(self.headers.get("content-length") or 0)
@@ -429,6 +468,38 @@ class Handler(BaseHTTPRequestHandler):
             STATE["tokens"][token] = {"scopes": scopes, "boundary": body.get("boundary")}
             self._send(200, {"ok": True})
             return True
+        if self.path == "/__enroll_code":
+            body = self._body()
+            norm = _enroll_norm(body.get("code") or "")
+            if not norm or body.get("mode") not in MODES or not body.get("slug") or not body.get("name"):
+                self._error(400, "validation", "__enroll_code needs {code, slug, mode, name}")
+                return True
+            # Never derived from the code: a test looks for the code in what the
+            # role wrote and printed, and must not find it through the token.
+            token = body.get("token") or ("fsv1_enrolled_%d" % (len(STATE["enroll_codes"]) + 1))
+            STATE["tokens"][token] = {
+                "scopes": ["admin:edges:register"],
+                "boundary": {"backendSlugs": [body["slug"]], "nodeNames": [body["name"]]},
+            }
+            given = {
+                "fcp_api_url": body.get("fcpApiUrl") or "http://%s" % self.headers.get("host"),
+                "fcp_api_token": token,
+                "fcp_remnawave_panel_slug": body["slug"],
+                "node_mode": body["mode"],
+                "node_name": body["name"],
+            }
+            if body.get("acmeEmail"):
+                given["remnawave_caddy_email"] = body["acmeEmail"]
+            if body.get("publicAddress"):
+                given["node_public_address"] = body["publicAddress"]
+            given.update(body.get("extraVars") or {})
+            STATE["enroll_codes"][norm] = {
+                "state": body.get("state") or "waiting",
+                "vars": given,
+                "contractVersion": int(body.get("contractVersion") or 1),
+            }
+            self._send(200, {"ok": True})
+            return True
         if self.path == "/__scenario":
             STATE["scenario"] = (self._body().get("name") or "plain")
             self._send(200, {"ok": True, "scenario": STATE["scenario"]})
@@ -529,10 +600,41 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _exchange(self):
+        """POST /api/v1/node-enroll/exchange: public, the code is the credential."""
+        STATE["enroll_exchanges"] += 1
+        if STATE["scenario"] == "enroll_rate_limited":
+            return self._error(429, "rate_limit.exceeded", "Too many requests", {"retryAfterMs": 1500000})
+        if STATE["scenario"] == "enroll_unavailable":
+            return self._error(503, "node_enroll.unavailable", "Enrollment codes are not set up")
+        try:
+            body = self._body()
+        except ValueError:
+            return self._error(400, "validation", "Not JSON")
+        if not isinstance(body, dict) or not isinstance(body.get("code"), str):
+            return self._error(400, "validation", "code is required")
+        entry = STATE["enroll_codes"].get(_enroll_norm(body["code"]) or "")
+        if not entry:
+            return self._error(404, "node_enroll.unknown", "No such enrollment code")
+        if entry["state"] == "used":
+            return self._error(409, "node_enroll.used", "This enrollment code was used already")
+        if entry["state"] == "expired":
+            return self._error(410, "node_enroll.expired", "This enrollment code expired")
+        entry["state"] = "used"
+        data = json.dumps({"enrollContractVersion": entry["contractVersion"], "vars": entry["vars"]}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("cache-control", "no-store")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
         self._record()
         if self._hooks():
             return
+        if self.path == "/api/v1/node-enroll/exchange":
+            return self._exchange()
         m = BY_NAME.match(self.path)
         if not m or not m.group("verb"):
             return self._error(404, "not_found", self.path)

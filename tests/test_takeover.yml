@@ -228,7 +228,7 @@
               - _st.results[1].json.container_ops | length == 0
               - not (remnawave_node_install_dir ~ '/.node_name') is exists
               - _takeover | bool
-              - _takeover_node_port == 2223
+              - _takeover_node_port | int == 2223
               - _takeover_front_running == 'nginx'
               - _takeover_front_hostname == 'amber.origin.example'
             success_msg: "not handed over: stopped before any write, FCP only read."

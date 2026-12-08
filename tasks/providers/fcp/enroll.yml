@@ -1,0 +1,173 @@
+---
+# tasks/providers/fcp/enroll.yml - the one-line node installer (FCP docs/servers.md
+# "Installing a node with one line"). FCP's install/node.sh runs local-run.yml
+# with an enrollment code (fcp_enroll_code) and FCP's address (fcp_api_url):
+#
+#   POST {fcp}/api/v1/node-enroll/exchange {code}   public, single use, 30 min
+#     200  {enrollContractVersion: 1, vars: {fcp_api_url, fcp_api_token,
+#           fcp_remnawave_panel_slug, node_mode, node_name,
+#           remnawave_caddy_email?, node_public_address?}}
+#     404 unknown, 409 used, 410 expired, 429 rate limited, 503 not set up
+#
+# This is the role's FIRST call to FCP. The token it answers is written
+# root-only on the machine (a 0600 file in a 0700 directory) BEFORE any other
+# call, with the vars it came with and the SHA-256 of the normalized code,
+# never the code itself. A rerun of the same code (409 used) goes on with the
+# token kept from the first run; every other refusal stops with one sentence.
+# The machine keeps the URL that answered the exchange as fcp_api_url.
+# Only the listed keys are taken (filter_plugins/fcp_enroll.py).
+#
+# The code and the token never reach the output: every task below that holds
+# either carries no_log (tests/no_log_guard.py checks it).
+#
+# The URL the run goes on with is the one the exchange was made against (the
+# installer passes it with -e, and an extra var outranks anything a task sets):
+# FCP's own fcp_api_url is noted when it differs, and the machine keeps the one
+# that answered.
+
+- name: Refuse an enrollment code outside a deploy
+  assert:
+    that:
+      - operation_mode == 'deploy'
+    fail_msg: >-
+      An enrollment code goes with operation_mode=deploy only (got
+      '{{ operation_mode }}'): later runs on this machine need no code.
+
+- name: Refuse an enrollment without FCP's address
+  assert:
+    that:
+      - fcp_api_url | default('') | length > 0
+    fail_msg: "fcp_api_url is required with fcp_enroll_code: the installer passes both."
+
+- name: Read the enrollment code
+  set_fact:
+    _fcp_enroll_code_norm: "{{ fcp_enroll_code | string | fcp_enroll_code_normalize }}"
+    _fcp_enroll_code_sha256: "{{ fcp_enroll_code | string | fcp_enroll_code_sha256 }}"
+  no_log: true
+
+- name: Refuse a code that cannot be an enrollment code
+  fail:
+    msg: >-
+      That is not an enrollment code (FSE- and 8 letters and digits, as FCP
+      shows it): copy the whole command from FCP again.
+  when: _fcp_enroll_code_norm | length == 0
+
+- name: Read what an earlier enrollment left on this machine
+  slurp:
+    src: "{{ fcp_enroll_state_file }}"
+  register: _fcp_enroll_state_file
+  failed_when: false
+  no_log: true
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Take the earlier enrollment
+  set_fact:
+    _fcp_enroll_persisted: "{{ _fcp_enroll_state_file.content | default('') | fcp_enroll_state_parse }}"
+  no_log: true
+
+- name: Trade the enrollment code for this node's token
+  uri:
+    url: "{{ fcp_api_url | regex_replace('/+$', '') }}/api/v1/node-enroll/exchange"
+    method: POST
+    headers:
+      Content-Type: "application/json"
+      Accept: "application/json"
+    body_format: json
+    body:
+      code: "{{ _fcp_enroll_code_norm }}"
+    status_code: [200]
+    return_content: yes
+    timeout: 30
+  register: _fcp_enroll_exchange
+  delegate_to: localhost
+  no_log: true
+  failed_when: false
+
+# One expression in a filter: the same on 2.14 and 2.19, and it reads only the
+# keys FCP lists.
+- name: Read FCP's answer
+  set_fact:
+    _fcp_enroll: "{{ _fcp_enroll_exchange | fcp_enroll_outcome(_fcp_enroll_persisted, _fcp_enroll_code_sha256) }}"
+  no_log: true
+
+# The sentence holds neither the code nor the token; the task reads the
+# answer, so it is no_log too.
+- name: Note what FCP said
+  set_fact:
+    _fcp_enroll_action: "{{ _fcp_enroll.action }}"
+    _fcp_enroll_message: "{{ _fcp_enroll.message | default('') }}"
+  no_log: true
+
+- name: Stop on a refused enrollment
+  fail:
+    msg: "{{ _fcp_enroll_message }}"
+  when: _fcp_enroll_action == 'stop'
+
+# Before any other FCP call: a run that stops after this resumes with the
+# token, and a rerun of the same code (409 used) finds it.
+- name: Keep the token root-only on this machine
+  when: _fcp_enroll_action == 'take'
+  become: "{{ _fcp_become | default(true) }}"
+  block:
+    - name: Create the enrollment directory (0700)
+      file:
+        path: "{{ fcp_enroll_state_dir }}"
+        state: directory
+        mode: '0700'
+        owner: "{{ fcp_enroll_state_owner | default(omit, true) }}"
+        group: "{{ fcp_enroll_state_owner | default(omit, true) }}"
+
+    - name: Write the token, its vars and the code's fingerprint (0600)
+      copy:
+        content: >-
+          {{ _fcp_enroll.vars
+             | combine({'fcp_api_url': fcp_api_url | regex_replace('/+$', '')})
+             | fcp_enroll_state(_fcp_enroll_code_sha256) | to_nice_json }}
+        dest: "{{ fcp_enroll_state_file }}"
+        mode: '0600'
+        owner: "{{ fcp_enroll_state_owner | default(omit, true) }}"
+        group: "{{ fcp_enroll_state_owner | default(omit, true) }}"
+      no_log: true
+
+- name: Note a rerun of the same code
+  debug:
+    msg: >-
+      This code was traded on an earlier run on this machine: going on with the
+      token kept from it.
+  when: _fcp_enroll_action == 'reuse'
+
+- name: Take the node's FCP settings from the enrollment
+  set_fact:
+    fcp_api_token: "{{ _fcp_enroll.vars.fcp_api_token }}"
+    fcp_remnawave_panel_slug: "{{ _fcp_enroll.vars.fcp_remnawave_panel_slug }}"
+    node_name: "{{ _fcp_enroll.vars.node_name }}"
+    node_mode: "{{ _fcp_enroll.vars.node_mode }}"
+    _fcp_enroll_fcp_url: "{{ _fcp_enroll.vars.fcp_api_url }}"
+  no_log: true
+
+- name: Take the ACME account email from the enrollment
+  set_fact:
+    remnawave_caddy_email: "{{ _fcp_enroll.vars.remnawave_caddy_email }}"
+  when: _fcp_enroll.vars.remnawave_caddy_email is defined
+  no_log: true
+
+- name: Take the public address from the enrollment
+  set_fact:
+    node_public_address: "{{ _fcp_enroll.vars.node_public_address }}"
+  when: _fcp_enroll.vars.node_public_address is defined
+  no_log: true
+
+- name: Note an FCP that names itself otherwise
+  debug:
+    msg: >-
+      FCP names itself {{ _fcp_enroll_fcp_url }}; this run goes on with
+      {{ fcp_api_url }}, which answered the enrollment.
+  when: (_fcp_enroll_fcp_url | regex_replace('/+$', '')) != (fcp_api_url | regex_replace('/+$', ''))
+
+- name: Drop the enrollment's working facts
+  set_fact:
+    _fcp_enroll: {}
+    _fcp_enroll_exchange: {}
+    _fcp_enroll_persisted: {}
+    _fcp_enroll_code_norm: ""
+  no_log: true

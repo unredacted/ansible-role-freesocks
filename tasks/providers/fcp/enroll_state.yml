@@ -1,0 +1,54 @@
+---
+# tasks/providers/fcp/enroll_state.yml - a later run on a machine the one-line
+# installer enrolled (providers/fcp/enroll.yml): no code and no token given, so
+# the token the enrollment kept root-only on the machine is used, with the FCP
+# address, panel slug and node name it came with. The token is bounded to that
+# backend and node name, so those are taken from the file too. Nothing kept:
+# nothing changes, and "Validate FCP settings" asks for a token as before.
+
+- name: Read the token an earlier enrollment kept on this machine
+  slurp:
+    src: "{{ fcp_enroll_state_file }}"
+  register: _fcp_enroll_state_file
+  failed_when: false
+  no_log: true
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Take the earlier enrollment
+  set_fact:
+    _fcp_enroll_persisted: "{{ _fcp_enroll_state_file.content | default('') | fcp_enroll_state_parse }}"
+  no_log: true
+
+- name: Note whether this machine was enrolled by the installer
+  set_fact:
+    _fcp_enroll_kept: "{{ _fcp_enroll_persisted.vars is defined }}"
+  no_log: true
+
+- name: Use the token the enrollment kept
+  set_fact:
+    fcp_api_token: "{{ _fcp_enroll_persisted.vars.fcp_api_token }}"
+    fcp_remnawave_panel_slug: "{{ _fcp_enroll_persisted.vars.fcp_remnawave_panel_slug }}"
+  when: _fcp_enroll_kept | bool
+  no_log: true
+
+- name: Use the FCP address the enrollment kept
+  set_fact:
+    fcp_api_url: "{{ _fcp_enroll_persisted.vars.fcp_api_url }}"
+  when:
+    - _fcp_enroll_kept | bool
+    - fcp_api_url | default('') | length == 0
+  no_log: true
+
+- name: Use the node name the enrollment kept
+  set_fact:
+    node_name: "{{ _fcp_enroll_persisted.vars.node_name }}"
+  when:
+    - _fcp_enroll_kept | bool
+    - node_name | default('') | trim | length == 0
+  no_log: true
+
+- name: Drop the enrollment's working facts
+  set_fact:
+    _fcp_enroll_persisted: {}
+    _fcp_enroll_state_file: {}
+  no_log: true

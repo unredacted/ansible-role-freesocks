@@ -1,0 +1,40 @@
+---
+# local-run.yml - the one-line node installer's playbook (README "Installing a
+# node with one line"). FCP's install/node.sh runs it on the machine itself,
+# from a release tarball, as root:
+#
+#   ANSIBLE_COLLECTIONS_PATH=<release>/collections \
+#     ansible-playbook -i localhost, -c local -e @enroll.json \
+#     ansible-role-freesocks-<version>/local-run.yml
+#
+# enroll.json (0600) holds fcp_enroll_code and fcp_api_url. The role trades the
+# code for this node's own token as its first call to FCP, keeps the token
+# root-only on the machine (fcp_enroll_state_file) and deploys the node with the
+# name, mode and panel FCP's answer carries.
+#
+# Later runs on the machine need no code (the kept token is used):
+#
+#   ansible-playbook -i localhost, -c local <release>/local-run.yml -e operation_mode=update
+#
+# It runs on the ansible-core Debian ships (12: 2.14, 13: 2.19) with the
+# collections vendored in the release (nothing from Galaxy at run time).
+- name: FreeSocks node, run on the machine itself
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    operation_mode: deploy
+    # The run is root already (the installer refuses anything else): the
+    # role's privileged tasks run as it, with no sudo needed on the machine.
+    ansible_become: false
+    # The machine's own name, for operators in FCP (not inventory_hostname,
+    # which is "localhost" here).
+    node_machine_name: "{{ ansible_facts['hostname'] }}"
+  pre_tasks:
+    - name: Refuse to run as anyone but root
+      assert:
+        that:
+          - ansible_facts['user_uid'] | int == 0
+        fail_msg: "Run the node installer as root (sudo sh -s -- <code>)."
+  roles:
+    - role: "{{ playbook_dir }}"

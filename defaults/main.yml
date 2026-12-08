@@ -32,6 +32,18 @@ fcp_api_url: ""
 # name). admin:servers:manage is no role token: FCP bounds it like the register
 # scope, so on its own it never reaches the node secret. Vault it.
 fcp_api_token: ""
+# The one-line installer (README "Installing a node with one line"): FCP's
+# install/node.sh passes an enrollment code (FSE-XXXX-XXXX, single use, 30
+# minutes) with fcp_api_url; the role trades it for this node's own token as
+# its first FCP call, takes the node's name, mode and panel slug from FCP's
+# answer, and keeps the token root-only on the machine (a 0600 file in a 0700
+# directory, with the SHA-256 of the code, never the code). Later runs on the
+# machine with no token given use the one kept there. Never set it in an
+# inventory: a code is used once.
+fcp_enroll_code: ""
+fcp_enroll_state_dir: "/etc/freesocks/enroll"
+fcp_enroll_state_file: "{{ fcp_enroll_state_dir }}/fcp.json"
+fcp_enroll_state_owner: "root"
 # The panel's slug in FCP (Admin -> Backend servers).
 fcp_remnawave_panel_slug: "remnawave-primary"
 # The contract version this role speaks; FCP refuses an older one.
