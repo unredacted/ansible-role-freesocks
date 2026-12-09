@@ -39,7 +39,7 @@ On a fresh Debian 12 or 13 server, as root, with the command FCP shows when you 
 curl -fsSL https://fcp.example.org/install/node.sh | sudo sh -s -- FSE-XXXX-XXXX
 ```
 
-`FSE-XXXX-XXXX` is an enrollment code: it is single use, lasts 30 minutes, and is tied to the backend, the node's mode and name, and optionally the ACME email and the machine's public IPv4. FCP's script installs Debian's own `ansible-core`, downloads a pinned [release](#releases) of this role (checking its SHA-256), and runs the release's `local-run.yml` on the machine itself. The code is handed over in a root-only file, never on a command line.
+`FSE-XXXX-XXXX` is an enrollment code: it is single use, lasts 30 minutes, and is tied to the backend, the node's mode and name, and optionally the ACME email and the machine's public IPv4. FCP's script installs Debian's own `ansible-core` (and `python3-requests`, which the role needs to read a Docker that is already on the machine), downloads a pinned [release](#releases) of this role (checking its SHA-256), and runs the release's `local-run.yml` on the machine itself. The code is handed over in a root-only file, never on a command line.
 
 The role then:
 
