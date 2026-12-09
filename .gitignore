@@ -24,3 +24,6 @@ tests/.router/
 tests/.takeover/
 tests/.takeover-preview/
 tests/.takeover-preview-planted/
+tests/.enroll/
+tests/.release/
+dist/

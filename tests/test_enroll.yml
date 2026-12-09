@@ -1,0 +1,416 @@
+---
+# tests/test_enroll.yml
+#
+# Offline test of the one-line node installer's enrollment step
+# (tasks/providers/fcp/enroll.yml, filter_plugins/fcp_enroll.py) against
+# tests/mock_fcp.py's POST /api/v1/node-enroll/exchange:
+#   (a) a code typed loosely (case, spaces, I for 1, O for 0) is traded: the
+#       exchange is the first FCP call, FCP's vars become the role's (token,
+#       panel slug, node name and mode, ACME email, public address), a key FCP
+#       does not list is ignored, the URL that answered is kept; the token is
+#       persisted in a 0600 file in a 0700 directory with the vars and the
+#       SHA-256 of the normalized code, never the code;
+#   (b) a code without the optional keys leaves them unset;
+#   (c) the same code again (409 used) goes on with the persisted token and
+#       leaves the file as it was;
+#   (d) a used code the machine never traded stops with one sentence;
+#   (e) every other refusal (404, 410, 429 with the wait, 503, a newer
+#       contract, an unreachable FCP, a malformed code, a mode other than
+#       deploy) stops with one plain sentence that holds no code, and leaves
+#       the persisted file alone; a malformed code is not even sent;
+#   (f) a later run with neither code nor token takes the persisted one
+#       (providers/fcp/enroll_state.yml), with the optional ACME email and
+#       public address unless the run names its own; a damaged file is ignored;
+#   (g) STRUCTURAL: tests/no_log_guard.py finds no task of the role that holds
+#       the code or a token without no_log, and catches every bad task of
+#       tests/no_log_guard_bad.yml (and none of the fine ones);
+#   (h) the output of a real run (-vvv), a rerun and a refusal holds neither
+#       the code nor the token.
+#
+# Run: ansible-playbook tests/test_enroll.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _port: 8836
+    _mock: "http://127.0.0.1:8836"
+    _dir: "{{ playbook_dir }}/.enroll"
+    fcp_api_url: "http://127.0.0.1:8836"
+    operation_mode: deploy
+    _fcp_become: false
+    fcp_enroll_state_dir: "{{ playbook_dir }}/.enroll/state"
+    fcp_enroll_state_file: "{{ playbook_dir }}/.enroll/state/fcp.json"
+    fcp_enroll_state_owner: ""
+    _required: [fcp_api_token, fcp_api_url, fcp_remnawave_panel_slug, node_mode, node_name]
+  tasks:
+    - name: Start the mock FCP
+      command: python3 {{ playbook_dir }}/mock_fcp.py {{ _port }}
+      async: 600
+      poll: 0
+
+    - name: Wait for the mock
+      uri:
+        url: "{{ _mock }}/__state"
+        status_code: 200
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+
+    - block:
+        - name: Start from a clean scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: absent
+
+        - name: Make the codes an admin would make
+          uri:
+            url: "{{ _mock }}/__enroll_code"
+            method: POST
+            body_format: json
+            body: "{{ item }}"
+          loop:
+            # (a) every key, FCP naming itself otherwise, keys the role must not take
+            - code: FSE-7Q4K-M210
+              token: fsv1_enrolled_node_a
+              slug: panel-a
+              mode: freedom-ws
+              name: quiet-falcon-nest
+              acmeEmail: ops@example.org
+              publicAddress: 203.0.113.7
+              fcpApiUrl: "https://fcp.example.org"
+              extraVars:
+                remnawave_node_image: "registry.example.test/not-the-node:1"
+                fcp_role_contract_version: "9"
+                operation_mode: wipe
+            # (b) (c) no optional keys
+            - {code: FSE-ABCD-EFGH, token: fsv1_enrolled_node_b, slug: panel-a, mode: privacy-reality, name: calm-river-delta}
+            # (d) used elsewhere
+            - {code: FSE-SEEN-0000, slug: panel-a, mode: privacy-reality, name: other-node-one, state: used}
+            # (e) expired; a newer contract
+            - {code: FSE-EXP1-RED0, slug: panel-a, mode: privacy-reality, name: late-node-one, state: expired}
+            - {code: FSE-NEW2-VER2, slug: panel-a, mode: privacy-reality, name: next-node-one, contractVersion: 2}
+            # (h) the output run
+            - {code: FSE-HSH0-0VT9, token: fsv1_enrolled_node_h, slug: panel-a, mode: freedom-reality, name: hush-node-one}
+
+        # (a) ------------------------------------------------------------------
+        - name: (a) trade a loosely typed code
+          include_tasks: enroll_case.yml
+          vars:
+            _code: " fse 7q4k-m2io "
+
+        - name: (a) the role took FCP's vars, and only those
+          assert:
+            that:
+              - not (_case_failed | bool)
+              - fcp_api_token == 'fsv1_enrolled_node_a'
+              - fcp_remnawave_panel_slug == 'panel-a'
+              - node_name == 'quiet-falcon-nest'
+              - node_mode == 'freedom-ws'
+              - remnawave_caddy_email == 'ops@example.org'
+              - node_public_address == '203.0.113.7'
+              - remnawave_node_image | default('') != 'registry.example.test/not-the-node:1'
+              - fcp_role_contract_version | default(2) | int == 2
+              - operation_mode == 'deploy'
+              - fcp_api_url == _mock
+            success_msg: "(a) token, slug, name, mode, email and address taken; unlisted keys ignored."
+
+        - name: (a) the exchange came first, once, with the normalized code
+          assert:
+            that:
+              - _state.enroll_exchanges == 1
+              - (_state.requests | selectattr('path', 'match', '^/api/') | list | first).path == '/api/v1/node-enroll/exchange'
+              - _state.enroll_codes['7Q4KM210'].state == 'used'
+            success_msg: "(a) the exchange is the first FCP call."
+
+        - name: (a) read the directory's mode
+          stat:
+            path: "{{ fcp_enroll_state_dir }}"
+          register: _kept_dir
+
+        - name: (a) the token is kept root-only, with the code's fingerprint and never the code
+          assert:
+            that:
+              - _kept_dir.stat.mode == '0700'
+              - _kept_stat.stat.mode == '0600'
+              - _kept.enrollStateVersion == 1
+              - _kept.codeSha256 == ('FSE-7Q4K-M210' | hash('sha256'))
+              - _kept.vars.fcp_api_token == 'fsv1_enrolled_node_a'
+              - _kept.vars.fcp_api_url == _mock
+              - _kept.vars.fcp_remnawave_panel_slug == 'panel-a'
+              - _kept.vars.node_name == 'quiet-falcon-nest'
+              - _kept.vars.node_mode == 'freedom-ws'
+              - _kept.vars.remnawave_caddy_email == 'ops@example.org'
+              - _kept.vars.node_public_address == '203.0.113.7'
+              - _kept.vars | length == 7
+              - "'remnawave_node_image' not in _kept.vars"
+              - (_kept_text | upper) is not search('7Q4K')
+              - (_kept_text | upper) is not search('M2IO')
+              - (_kept_text | upper) is not search('M210')
+            success_msg: "(a) 0600 in 0700: token, vars, sha256 of the code; the code is nowhere in it."
+
+        # (b) ------------------------------------------------------------------
+        - name: (b) trade a code without the optional keys
+          include_tasks: enroll_case.yml
+          vars:
+            _code: FSE-ABCD-EFGH
+
+        - name: (b) the optional keys stay unset
+          assert:
+            that:
+              - not (_case_failed | bool)
+              - node_name == 'calm-river-delta'
+              - remnawave_caddy_email == ''
+              - node_public_address == ''
+              - _kept.vars.keys() | sort == _required
+              - _kept.codeSha256 == ('FSE-ABCD-EFGH' | hash('sha256'))
+            success_msg: "(b) no email, no address: none set, none persisted."
+
+        - name: (b) note the file
+          set_fact:
+            _kept_b_checksum: "{{ _kept_stat.stat.checksum }}"
+
+        # (c) ------------------------------------------------------------------
+        - name: (c) the same code again
+          include_tasks: enroll_case.yml
+          vars:
+            _code: fse-abcd-efgh
+
+        - name: (c) a rerun goes on with the persisted token, the file untouched
+          assert:
+            that:
+              - not (_case_failed | bool)
+              - _state.enroll_exchanges == 3
+              - fcp_api_token == 'fsv1_enrolled_node_b'
+              - fcp_remnawave_panel_slug == 'panel-a'
+              - node_name == 'calm-river-delta'
+              - node_mode == 'privacy-reality'
+              - _kept_stat.stat.checksum == _kept_b_checksum
+            success_msg: "(c) 409 used with a matching fingerprint: the kept token."
+
+        # (d) (e) ----------------------------------------------------------------
+        - name: (d)(e) each refusal
+          include_tasks: enroll_refusal.yml
+          loop_control:
+            loop_var: _refusal
+            label: "{{ _refusal.label }}"
+          loop:
+            - label: (d) used, not by this machine
+              code: FSE-SEEN-0000
+              msg: "This enrollment code was used already, and not by an earlier run on this machine: make a new one in FCP (Admin -> Servers, the backend, Add a node)."
+            - label: (e) unknown
+              code: FSE-ZZZZ-ZZZZ
+              msg: "FCP does not know this enrollment code (mistyped, replaced by a newer code, or its backend was removed): check it, or make a new one in FCP (Admin -> Servers, the backend, Add a node)."
+            - label: (e) expired
+              code: FSE-EXP1-RED0
+              msg: "This enrollment code expired (a code lasts 30 minutes): make a new one in FCP (Admin -> Servers, the backend, Add a node)."
+            - label: (e) a newer contract
+              code: FSE-NEW2-VER2
+              msg: "FCP answered in enrollment contract 2 and this node role release knows only 1: update the release FCP pins, then make a new code (this one is used)."
+            - label: (e) rate limited
+              code: FSE-ABCD-EFGH
+              scenario: enroll_rate_limited
+              msg: "FCP refuses more enrollment attempts from this address for now: run the installer again in 25 minutes."
+            - label: (e) not set up
+              code: FSE-ABCD-EFGH
+              scenario: enroll_unavailable
+              msg: "This FCP cannot check enrollment codes (it is not set up for them yet): ask its admin, or use With Ansible in FCP."
+            - label: (e) unreachable
+              code: FSE-ABCD-EFGH
+              url: "http://127.0.0.1:9"
+              msg: "FCP could not be reached to trade the enrollment code: check this machine's network and run the same command again."
+            - label: (e) malformed, never sent
+              code: FSE-ABCD-EFG
+              not_sent: true
+              msg: "That is not an enrollment code (FSE- and 8 letters and digits, as FCP shows it): copy the whole command from FCP again."
+            - label: (e) not a deploy
+              code: FSE-ABCD-EFGH
+              mode: update
+              not_sent: true
+              msg: "An enrollment code goes with operation_mode=deploy only (got 'update'): later runs on this machine need no code."
+
+        # (f) ------------------------------------------------------------------
+        - name: (f) a later run, no code and no token
+          set_fact:
+            fcp_api_token: ""
+            fcp_api_url: ""
+            node_name: ""
+            fcp_remnawave_panel_slug: "remnawave-primary"
+            remnawave_caddy_email: ""
+            node_public_address: ""
+          no_log: true
+
+        - name: (f) read the kept token
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/enroll_state.yml
+
+        - name: (f) the kept token, address, slug and name are used
+          assert:
+            that:
+              - fcp_api_token == 'fsv1_enrolled_node_b'
+              - fcp_api_url == _mock
+              - fcp_remnawave_panel_slug == 'panel-a'
+              - node_name == 'calm-river-delta'
+            success_msg: "(f) a later run on the machine uses the kept token."
+
+        - name: (f) node b had no optional settings, so none are made up
+          assert:
+            that:
+              - remnawave_caddy_email == ''
+              - node_public_address == ''
+            success_msg: "(f) absent optional settings stay absent."
+
+        - name: (f) a kept enrollment with both optional settings
+          copy:
+            content: >-
+              {{ {'enrollStateVersion': 1, 'codeSha256': 'a' * 64,
+                  'vars': {'fcp_api_url': _mock, 'fcp_api_token': 'fsv1_enrolled_node_f',
+                           'fcp_remnawave_panel_slug': 'panel-a', 'node_mode': 'freedom-ws',
+                           'node_name': 'quiet-falcon-nest',
+                           'remnawave_caddy_email': 'ops@example.org',
+                           'node_public_address': '203.0.113.7'}} | to_nice_json }}
+            dest: "{{ fcp_enroll_state_file }}"
+            mode: '0600'
+          no_log: true
+
+        - name: (f) a later run, no code, no token, no settings given
+          set_fact:
+            fcp_api_token: ""
+            node_name: ""
+            remnawave_caddy_email: ""
+            node_public_address: ""
+          no_log: true
+
+        - name: (f) read the kept enrollment
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/enroll_state.yml
+
+        - name: (f) the kept ACME email and public address come back
+          assert:
+            that:
+              - fcp_api_token == 'fsv1_enrolled_node_f'
+              - node_name == 'quiet-falcon-nest'
+              - remnawave_caddy_email == 'ops@example.org'
+              - node_public_address == '203.0.113.7'
+            success_msg: "(f) a later run gets the optional settings FCP gave."
+
+        - name: (f) a later run that names its own settings
+          set_fact:
+            fcp_api_token: ""
+            remnawave_caddy_email: "admin@example.net"
+            node_public_address: "198.51.100.9"
+          no_log: true
+
+        - name: (f) read the kept enrollment again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/enroll_state.yml
+
+        - name: (f) settings given on the run win over the kept ones
+          assert:
+            that:
+              - fcp_api_token == 'fsv1_enrolled_node_f'
+              - remnawave_caddy_email == 'admin@example.net'
+              - node_public_address == '198.51.100.9'
+            success_msg: "(f) a value given on the run wins."
+
+        - name: (f) damage the file
+          copy:
+            content: "{\"enrollStateVersion\": 1, \"vars\": {\"fcp_api_token\": \"fsv1_x\"}}\n"
+            dest: "{{ fcp_enroll_state_file }}"
+            mode: '0600'
+
+        - name: (f) a later run again
+          set_fact:
+            fcp_api_token: ""
+            fcp_api_url: "{{ _mock }}"
+          no_log: true
+
+        - name: (f) read the damaged file
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/enroll_state.yml
+
+        - name: (f) a damaged file is ignored
+          assert:
+            that:
+              - fcp_api_token == ''
+            success_msg: "(f) an incomplete file gives no token."
+
+        # (g) ------------------------------------------------------------------
+        - name: (g) the guard on the role
+          command: "{{ ansible_playbook_python }} {{ playbook_dir }}/no_log_guard.py"
+          register: _guard_role
+          changed_when: false
+          failed_when: false
+
+        - name: (g) the guard on the bad fixture
+          command: "{{ ansible_playbook_python }} {{ playbook_dir }}/no_log_guard.py {{ playbook_dir }}/no_log_guard_bad.yml"
+          register: _guard_bad
+          changed_when: false
+          failed_when: false
+
+        - name: (g) the role passes, every bad task is caught, no fine one is
+          assert:
+            that:
+              - _guard_role.rc == 0
+              - _guard_role.stdout is search('0 offence')
+              - _guard_bad.rc == 1
+              - _guard_bad.stdout_lines | select('search', "'BAD ") | list | length == 7
+              - _guard_bad.stdout is not search('FINE ')
+              - _guard_bad.stdout is search('7 offence')
+            fail_msg: "{{ _guard_role.stdout }} / {{ _guard_bad.stdout }}"
+            success_msg: "(g) no task of the role holds the code or a token without no_log."
+
+        # (h) ------------------------------------------------------------------
+        - name: (h) write the installer's enroll.json
+          copy:
+            content: "{{ {'fcp_enroll_code': 'FSE-HSH0-0VT9', 'fcp_api_url': _mock} | to_json }}"
+            dest: "{{ _dir }}/enroll.json"
+            mode: '0600'
+
+        - name: (h) run, rerun, and run a refused code, each at -vvv
+          command:
+            argv:
+              - ansible-playbook
+              - -vvv
+              - "{{ playbook_dir }}/enroll_run.yml"
+              - -e
+              - "@{{ _dir }}/enroll.json"
+              - -e
+              - "fcp_enroll_state_dir={{ _dir }}/out-state fcp_enroll_state_file={{ _dir }}/out-state/fcp.json"
+              - -e
+              - "{{ item }}"
+          loop:
+            - "_run=first"
+            - "_run=again"
+            - "fcp_enroll_code=FSE-ZZZZ-YYYY"
+          register: _runs
+          changed_when: false
+          failed_when: false
+
+        - name: (h) the output holds neither the code nor the token
+          assert:
+            that:
+              - _runs.results[0].rc == 0
+              - _runs.results[0].stdout is search('enrolled as hush-node-one in mode freedom-reality')
+              - _runs.results[1].rc == 0
+              - _runs.results[1].stdout is search('going on with the token kept')
+              - _runs.results[2].rc != 0
+              - _runs.results[2].stdout is search('FCP does not know this enrollment code')
+              - (_runs.results | map(attribute='stdout') | join('\n') | upper) is not search('HSH0')
+              - (_runs.results | map(attribute='stdout') | join('\n') | upper) is not search('0VT9')
+              - (_runs.results | map(attribute='stdout') | join('\n') | upper) is not search('ZZZZ-YYYY')
+              - (_runs.results | map(attribute='stdout') | join('\n')) is not search('fsv1_enrolled_')
+              - (_runs.results | map(attribute='stderr') | join('\n')) is not search('fsv1_enrolled_')
+            fail_msg: "a run printed the code or the token, or did not run (rc {{ _runs.results | map(attribute='rc') | list }})"
+            success_msg: "(h) -vvv: neither the code nor the token in the output of a run, a rerun or a refusal."
+      always:
+        - name: Stop the mock
+          shell: "pkill -f '[m]ock_fcp.py {{ _port }}' || true"
+        - name: Remove the scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: absent

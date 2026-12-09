@@ -274,3 +274,11 @@
   loop: [".node_name", ".node_mode", ".node_purpose", ".node_former_names"]
   become: yes
   when: _fcp_retire.status == 404 or (_fcp_wiped.status | default(0)) == 200
+
+# The token the one-line installer kept is for this node only: it goes with it.
+- name: Remove the token an enrollment kept
+  file:
+    path: "{{ fcp_enroll_state_file }}"
+    state: absent
+  become: yes
+  when: _fcp_retire.status == 404 or (_fcp_wiped.status | default(0)) == 200

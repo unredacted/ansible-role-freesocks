@@ -4,8 +4,10 @@
 A preview must be safe on a live node: no change on the machine, no write to
 FCP. This reads the role's task files and fails unless:
 
-  - in tasks/main.yml, every task before the preview is an `assert` (no write
-    can run first), the preview is an include_tasks of takeover/preview.yml
+  - in tasks/main.yml, every task before the preview is an `assert`, or an
+    include_tasks of a file that reads only and calls nothing (no write can
+    run first: the kept-token read of the one-line installer), the preview
+    is an include_tasks of takeover/preview.yml
     with `apply: {check_mode: true}`, and the very next task is
     `meta: end_host` under the same condition (nothing after it runs);
   - every task the preview can reach (takeover/preview.yml and every file it
@@ -61,7 +63,7 @@ def load(path):
         return yaml.safe_load(f) or []
 
 
-def check_file(role, rel, seen, findings):
+def check_file(role, rel, seen, findings, allow_get=True):
     if rel in seen:
         return
     seen.add(rel)
@@ -80,7 +82,9 @@ def check_file(role, rel, seen, findings):
             if "{{" in str(target):
                 findings.append("%s: a templated include cannot be checked" % label)
             else:
-                check_file(role, target, seen, findings)
+                check_file(role, target, seen, findings, allow_get)
+        elif mod == "uri" and not allow_get:
+            findings.append("%s: uri before the preview (nothing may call FCP first)" % label)
         elif mod == "uri":
             args = t[[k for k in t if short(k) == "uri"][0]]
             if str(args.get("method", "GET")).upper() != "GET":
@@ -106,7 +110,14 @@ def main(role):
                 if (arg.get("apply") or {}).get("check_mode") is not True:
                     findings.append("main.yml: the preview include must apply check_mode: true")
                 break
-        if mod != "assert":
+        if mod in INCLUDES:
+            arg = t[[k for k in t if short(k) == mod][0]]
+            target = arg.get("file") if isinstance(arg, dict) else arg
+            if "{{" in str(target):
+                findings.append("main.yml: %r: a templated include before the preview" % t.get("name"))
+            else:
+                check_file(role, target, set(), findings, allow_get=False)
+        elif mod != "assert":
             findings.append("main.yml: %r (%s) runs before the preview" % (t.get("name"), mod))
     if idx is None:
         findings.append("main.yml: no include of takeover/preview.yml")

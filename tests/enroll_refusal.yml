@@ -1,0 +1,46 @@
+---
+# tests/enroll_refusal.yml - one refused enrollment for tests/test_enroll.yml
+# (loop var _refusal: {label, code, msg, scenario?, url?, mode?, not_sent?}).
+# The run must stop with exactly that one sentence, holding no part of the
+# code, leave the persisted file as (b) wrote it, and, when not_sent, never
+# reach FCP. Not named test_*.
+
+- name: "{{ _refusal.label }}: the mock's scenario"
+  uri:
+    url: "{{ _mock }}/__scenario"
+    method: POST
+    body_format: json
+    body: {name: "{{ _refusal.scenario | default('plain') }}"}
+
+- name: "{{ _refusal.label }}: the exchanges so far"
+  uri:
+    url: "{{ _mock }}/__state"
+    return_content: yes
+  register: _before
+
+- name: "{{ _refusal.label }}: run"
+  include_tasks: enroll_case.yml
+  vars:
+    _code: "{{ _refusal.code }}"
+    _url: "{{ _refusal.url | default(_mock) }}"
+    _mode: "{{ _refusal.mode | default('deploy') }}"
+
+- name: "{{ _refusal.label }}: back to the plain scenario"
+  uri:
+    url: "{{ _mock }}/__scenario"
+    method: POST
+    body_format: json
+    body: {name: plain}
+
+- name: "{{ _refusal.label }}: one plain sentence, nothing written"
+  assert:
+    that:
+      - _case_failed | bool
+      - _case_msg == _refusal.msg
+      - "'\n' not in _case_msg"
+      - (_case_msg | upper) is not search((_refusal.code | upper)[-4:])
+      - _kept_stat.stat.checksum == _kept_b_checksum
+      # (2.14 wraps a conditional in {% if %}: no bare inline if-else here)
+      - not (_refusal.not_sent | default(false) | bool) or (_state.enroll_exchanges | int == _before.json.enroll_exchanges | int)
+    fail_msg: "got: {{ _case_msg }}"
+    success_msg: "{{ _refusal.label }}: {{ _case_msg }}"

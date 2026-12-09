@@ -3,8 +3,10 @@ galaxy_info:
   description: Bootstraps a FreeSocks proxy node (Remnawave/Xray) and enrolls it with the FreeSocks Control Plane, which owns the panel and the release to members
   company: Unredacted Inc
   license: GPL-3.0-only
-  # community.docker >=3.4.0 (docker_compose_v2) and modern Jinja filters need ansible-core 2.15+.
-  min_ansible_version: "2.15"
+  # ansible-core 2.14 (Debian 12's, which the one-line installer runs the role
+  # with) and later; community.docker 3.x (>= 3.6.0 for docker_compose_v2) is
+  # the line that still supports 2.14, and the release tarball vendors it.
+  min_ansible_version: "2.14"
   platforms:
     - name: Debian
       versions:

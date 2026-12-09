@@ -24,12 +24,46 @@ A node never reaches a member before an operator approves it in Admin -> Servers
 ## Requirements
 
 - Debian 12 or 13, Python 3, ports **80 and 443 free** on a node whose mode runs a front server (HTTP-01 on 80, TLS on 443)
-- Controller: ansible-core >= 2.15 and the collections in `requirements.yml`:
+- Controller: ansible-core >= 2.14 and the collections in `requirements.yml` (the [one-line installer](#installing-a-node-with-one-line) needs neither: it brings both):
   ```sh
   ansible-galaxy collection install -r requirements.yml
   ```
 - In FCP: the panel registered under Backend servers, **Set up this panel** done (Admin -> Servers), and a token for the role (below).
 - A host firewall the role can keep its rules in (ufw, firewalld or nftables), or none: see [Firewall](#firewall). SSH, the node API port (2222) and port 80 on a front node stay yours to open. With `node_address_interface` set, the role keeps the node API port to that interface (see [The node API port](#the-node-api-port)).
+
+## Installing a node with one line
+
+On a fresh Debian 12 or 13 server, as root, with the command FCP shows when you add a node (Admin -> Servers, the backend, **Add a node**):
+
+```sh
+curl -fsSL https://fcp.example.org/install/node.sh | sudo sh -s -- FSE-XXXX-XXXX
+```
+
+`FSE-XXXX-XXXX` is an enrollment code: it is single use, lasts 30 minutes, and is tied to the backend, the node's mode and name, and optionally the ACME email and the machine's public IPv4. FCP's script installs Debian's own `ansible-core`, downloads a pinned [release](#releases) of this role (checking its SHA-256), and runs the release's `local-run.yml` on the machine itself. The code is handed over in a root-only file, never on a command line.
+
+The role then:
+
+1. **Trades the code for this node's own token.** Its first call to FCP is `POST /api/v1/node-enroll/exchange`. The answer carries the token (`admin:edges:register`, bounded to this backend and node name), the panel slug, the node's name and mode, and the optional email and address. Only those keys are taken.
+2. **Keeps the token root-only**, before any other call to FCP: `/etc/freesocks/enroll/fcp.json` (0600, in a 0700 directory) holds the token, the vars it came with, FCP's address, and the SHA-256 of the code, never the code itself.
+3. **Deploys the node** as in [Deploy](#2-deploy), with what FCP's answer said.
+
+Running the same command again, after a run that stopped, is fine: FCP answers that the code was used, and the role recognizes the code it traded and goes on with the kept token. Any other refusal stops the run with one sentence:
+
+| FCP says               | What to do                                                           |
+| ---------------------- | -------------------------------------------------------------------- |
+| unknown code (404)     | Check it, or make a new one (a newer code for the node replaces it)  |
+| used (409), elsewhere  | Make a new one                                                       |
+| expired (410)          | Make a new one (a code lasts 30 minutes)                             |
+| too many tries (429)   | Run it again after the wait the message names                        |
+| not set up (503)       | FCP has no enrollment set up: ask its admin, or use With Ansible     |
+
+Later runs on the machine need no code: the kept token is used, with the ACME email and public address FCP gave with the code (a value passed with `-e` wins).
+
+```sh
+ansible-playbook -i localhost, -c local /path/to/ansible-role-freesocks-<version>/local-run.yml -e operation_mode=update
+```
+
+The code and the token never reach the output: every task that holds one carries `no_log`, and a structural test (`tests/no_log_guard.py`) fails on any that does not. A `wipe` removes the kept token once FCP has retired the node. Revoking the token in FCP (Tokens) cuts the machine off like any token.
 
 ## Quick start
 
@@ -353,7 +387,9 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `node_public_address`                 | default route          | The public IPv4 (members, the origin record, edges); set it behind NAT    |
 | `node_publish_ipv6`                   | `false`                | Report the v6 for the origin record (WebSocket)                           |
 | `node_origin_hostname`                |                        | The origin name when FCP does not manage the zone (WebSocket)             |
-| `fcp_api_url`, `fcp_api_token`        |                        | FCP and its token (vault)                                                 |
+| `fcp_api_url`, `fcp_api_token`        |                        | FCP and its token (vault); with neither token nor code, the token an enrollment kept on the machine |
+| `fcp_enroll_code`                     |                        | An enrollment code (the one-line installer passes it); traded for the token, never kept |
+| `fcp_enroll_state_dir` / `_file` / `_owner` | `/etc/freesocks/enroll`, `…/fcp.json`, `root` | Where the enrollment keeps the token (0700 / 0600) |
 | `fcp_remnawave_panel_slug`            | `remnawave-primary`    | The panel's slug in FCP                                                   |
 | `fcp_wait_machine_ready`              | `true`                 | Wait for FCP's verification after the applied report                      |
 | `fcp_status_gate`                     | `false`                | At the end, wait for the node's own view to be healthy, then the backend row (`admin:status:read`) |
@@ -384,7 +420,7 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 
 ## What the role writes on the machine
 
-`/opt/remnanode/docker-compose.yml` (0640, carries the node secret; after a takeover, the old node's compose file set aside as `<file>.pre-takeover`, 0600), `.node_name` (written before the first FCP call), `.node_mode` (written once FCP accepted it), `.node_former_names` (after a rename), `.firewall_backends` (which firewalls hold the role's rules), `.applied_revision`; `/etc/logrotate.d/remnanode`; when the mode runs a front server the decoy under `/var/www/decoy` (the stock page, or a kit's site from a reference picked at random once per machine and kept in `/opt/remnanode/.decoy_ref`, never from the node's name); with Caddy `/etc/caddy/Caddyfile` and and Caddy's state, data and config directories (`/var/lib/caddy`, its `.local/share/caddy` and `.config/caddy`, owned by `caddy`), made before Caddy starts in case an earlier install left the `caddy` user without its home; with nginx the nginx.org key, repository, pin (`/etc/apt/preferences.d/99freesocks-nginx`) and unattended-upgrades origin (`/etc/apt/apt.conf.d/52freesocks-nginx`), `/etc/nginx/freesocks/nginx.conf`, the unit drop-in `/etc/systemd/system/nginx.service.d/freesocks.conf`, the ACME state under `/var/lib/nginx-acme` and the kernel drop-in `/etc/sysctl.d/61-freesocks-front.conf`; for the length of a pull only, the Docker Hub login under `/run/remnanode-docker` and the IPv4 pin in `/etc/hosts`; the role's firewall object (the ufw profile `freesocks-fcp`, the firewalld service `freesocks-fcp`, or the nftables set file); on a Freedom node FCP asked for WARP egress, Cloudflare's key, repository (`/etc/apt/sources.list.d/cloudflare-client.list`) and unattended-upgrades origin (`/etc/apt/apt.conf.d/52freesocks-warp`), the `cloudflare-warp` package with its state in `/var/lib/cloudflare-warp`, the unit drop-in `/etc/systemd/system/warp-svc.service.d/freesocks.conf` and the held-back port's drop-in `/etc/sysctl.d/62-freesocks-warp.conf`; the drop-in that holds FCP's router ports back, `/etc/sysctl.d/63-freesocks-router.conf`; with `node_address_interface` set, the node API guard `/etc/freesocks/node-api-guard.nft`, its unit `/etc/systemd/system/freesocks-node-api-guard.service` and the nftables package; the sysctl drop-in `/etc/sysctl.d/60-freesocks-node.conf` (and, with `node_tcp_bbr`, `/etc/modules-load.d/freesocks-node.conf` and the record `/etc/sysctl.d/60-freesocks-node.previous`). The node's country lives in FCP (the node's Settings), not here.
+With the one-line installer, `/etc/freesocks/enroll/fcp.json` (0600 in a 0700 directory, root's: the node's FCP token, its vars and the code's SHA-256). `/opt/remnanode/docker-compose.yml` (0640, carries the node secret; after a takeover, the old node's compose file set aside as `<file>.pre-takeover`, 0600), `.node_name` (written before the first FCP call), `.node_mode` (written once FCP accepted it), `.node_former_names` (after a rename), `.firewall_backends` (which firewalls hold the role's rules), `.applied_revision`; `/etc/logrotate.d/remnanode`; when the mode runs a front server the decoy under `/var/www/decoy` (the stock page, or a kit's site from a reference picked at random once per machine and kept in `/opt/remnanode/.decoy_ref`, never from the node's name); with Caddy `/etc/caddy/Caddyfile` and and Caddy's state, data and config directories (`/var/lib/caddy`, its `.local/share/caddy` and `.config/caddy`, owned by `caddy`), made before Caddy starts in case an earlier install left the `caddy` user without its home; with nginx the nginx.org key, repository, pin (`/etc/apt/preferences.d/99freesocks-nginx`) and unattended-upgrades origin (`/etc/apt/apt.conf.d/52freesocks-nginx`), `/etc/nginx/freesocks/nginx.conf`, the unit drop-in `/etc/systemd/system/nginx.service.d/freesocks.conf`, the ACME state under `/var/lib/nginx-acme` and the kernel drop-in `/etc/sysctl.d/61-freesocks-front.conf`; for the length of a pull only, the Docker Hub login under `/run/remnanode-docker` and the IPv4 pin in `/etc/hosts`; the role's firewall object (the ufw profile `freesocks-fcp`, the firewalld service `freesocks-fcp`, or the nftables set file); on a Freedom node FCP asked for WARP egress, Cloudflare's key, repository (`/etc/apt/sources.list.d/cloudflare-client.list`) and unattended-upgrades origin (`/etc/apt/apt.conf.d/52freesocks-warp`), the `cloudflare-warp` package with its state in `/var/lib/cloudflare-warp`, the unit drop-in `/etc/systemd/system/warp-svc.service.d/freesocks.conf` and the held-back port's drop-in `/etc/sysctl.d/62-freesocks-warp.conf`; the drop-in that holds FCP's router ports back, `/etc/sysctl.d/63-freesocks-router.conf`; with `node_address_interface` set, the node API guard `/etc/freesocks/node-api-guard.nft`, its unit `/etc/systemd/system/freesocks-node-api-guard.service` and the nftables package; the sysctl drop-in `/etc/sysctl.d/60-freesocks-node.conf` (and, with `node_tcp_bbr`, `/etc/modules-load.d/freesocks-node.conf` and the record `/etc/sysctl.d/60-freesocks-node.previous`). The node's country lives in FCP (the node's Settings), not here.
 
 ## Testing
 
@@ -405,6 +441,36 @@ Offline: the bootstrap contract against `tests/mock_fcp.py` (`test_register.yml`
 - the report (compose, container, firewall, front, kernel, packages, WARP);
 - that FCP got only GETs, Docker got no container write, and no file under the machine changed;
 - a static guard (`tests/preview_guard.py`): every task the preview reaches only reads, the one `uri` is a GET, and nothing after the preview runs. A `command` planted in an included file is caught. The image pull test needs `community.docker` (`requirements.yml`) and the `requests` library in the Python that runs Ansible. CI runs the same, with Caddy and nginx (with its ACME module) installed.
+
+The one-line installer's part: `test_enroll.yml` runs the enrollment against the mock FCP's exchange (`/api/v1/node-enroll/exchange`). It covers:
+- a loosely typed code traded as the first FCP call, FCP's vars taken (and nothing it does not list), the token kept 0600 in 0700 with the code's SHA-256 and never the code;
+- the optional email and address absent;
+- the same code again (409 used) going on with the kept token;
+- each refusal (used elsewhere, unknown, expired, a newer contract, rate limited, not set up, unreachable, malformed, not a deploy) stopping with one sentence that holds no code and writing nothing;
+- a later run taking the kept token and the kept optional settings (a value given on the run wins), and a damaged file ignored;
+- the `no_log` guard (`tests/no_log_guard.py`) over the role, and over `tests/no_log_guard_bad.yml`, whose every bad task it must catch;
+- the output of a run, a rerun and a refusal at `-vvv` holding neither the code nor the token.
+
+`test_release_layout.yml` builds the release tarball without its collections and checks it against the contract (`scripts/check-release.py`), and that two builds are the same bytes.
+
+Debian's own ansible-core: CI's `debian` job runs the whole suite on Debian 12 (ansible-core 2.14) and 13 (2.19) with the collections from the release tarball, then the tarball's `local-run.yml` the way the installer runs it (`tests/release_smoke.sh`). Locally, in a container:
+
+```sh
+docker run --rm -v "$PWD:/src:ro" debian:bookworm bash -c 'apt-get update -q && apt-get install -y -q --no-install-recommends ansible-core python3-requests git >/dev/null && cp -a /src /w && cd /w && ansible-galaxy collection install -p /tmp/c "community.docker:==3.13.10" && ANSIBLE_COLLECTIONS_PATH=/tmp/c tests/run.sh'
+```
+
+## Releases
+
+A release is what the one-line installer downloads: `ansible-role-freesocks-<version>.tar.gz` on the GitHub release `v<version>` (`v2.x.y`), with `ansible-role-freesocks-<version>.tar.gz.sha256` beside it. The tarball has one top directory, `ansible-role-freesocks-<version>/`: the role, `local-run.yml` at its root, `RELEASE.json` (version, commit, collections), and the collections the role needs under `collections/` (community.docker 3.x, the line that still runs on ansible-core 2.14), each pinned by version and SHA-256 in `release/collections.json`. Nothing is fetched from Galaxy at run time.
+
+Pushing a tag `v2.x.y` runs `.github/workflows/release.yml`: it builds the tarball, checks it (`scripts/check-release.py`) and that a second build is the same bytes, runs the tarball's `local-run.yml` on Debian 12 and 13 (`tests/release_smoke.sh`), then publishes the release. FCP pins the version and the SHA-256 (`src/shared/nodeRoleRelease.ts`); nothing else in FCP names a version.
+
+The build is reproducible: the same commit builds the same bytes anywhere, so a published tarball can be checked against its tag.
+
+```sh
+scripts/build-release.py 2.1.0          # dist/ansible-role-freesocks-2.1.0.tar.gz and .sha256
+scripts/check-release.py dist/ansible-role-freesocks-2.1.0.tar.gz --version 2.1.0
+```
 
 ## License
 

@@ -1,0 +1,77 @@
+---
+# tasks/providers/fcp/enroll_state.yml - a later run on a machine the one-line
+# installer enrolled (providers/fcp/enroll.yml): no code and no token given, so
+# the token the enrollment kept root-only on the machine is used, with the FCP
+# address, panel slug and node name it came with. The token is bounded to that
+# backend and node name, so those are taken from the file too, and so are the
+# optional ACME email and public address when FCP gave them. Nothing kept:
+# nothing changes, and "Validate FCP settings" asks for a token as before.
+
+- name: Read the token an earlier enrollment kept on this machine
+  slurp:
+    src: "{{ fcp_enroll_state_file }}"
+  register: _fcp_enroll_state_file
+  failed_when: false
+  no_log: true
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Take the earlier enrollment
+  set_fact:
+    _fcp_enroll_persisted: "{{ _fcp_enroll_state_file.content | default('') | fcp_enroll_state_parse }}"
+  no_log: true
+
+- name: Note whether this machine was enrolled by the installer
+  set_fact:
+    _fcp_enroll_kept: "{{ _fcp_enroll_persisted.vars is defined }}"
+  no_log: true
+
+- name: Use the token the enrollment kept
+  set_fact:
+    fcp_api_token: "{{ _fcp_enroll_persisted.vars.fcp_api_token }}"
+    fcp_remnawave_panel_slug: "{{ _fcp_enroll_persisted.vars.fcp_remnawave_panel_slug }}"
+  when: _fcp_enroll_kept | bool
+  no_log: true
+
+- name: Use the FCP address the enrollment kept
+  set_fact:
+    fcp_api_url: "{{ _fcp_enroll_persisted.vars.fcp_api_url }}"
+  when:
+    - _fcp_enroll_kept | bool
+    - fcp_api_url | default('') | length == 0
+  no_log: true
+
+- name: Use the node name the enrollment kept
+  set_fact:
+    node_name: "{{ _fcp_enroll_persisted.vars.node_name }}"
+  when:
+    - _fcp_enroll_kept | bool
+    - node_name | default('') | trim | length == 0
+  no_log: true
+
+# The two optional settings FCP gave with the code. Without them a later run
+# (update) fails where the deploy passed: the front server asks for an ACME
+# email on every run, and a machine behind NAT needs its public address named.
+# A value given on the command line wins.
+- name: Use the ACME email the enrollment kept
+  set_fact:
+    remnawave_caddy_email: "{{ _fcp_enroll_persisted.vars.remnawave_caddy_email }}"
+  when:
+    - _fcp_enroll_kept | bool
+    - _fcp_enroll_persisted.vars.remnawave_caddy_email is defined
+    - remnawave_caddy_email | default('') | trim | length == 0
+  no_log: true
+
+- name: Use the public address the enrollment kept
+  set_fact:
+    node_public_address: "{{ _fcp_enroll_persisted.vars.node_public_address }}"
+  when:
+    - _fcp_enroll_kept | bool
+    - _fcp_enroll_persisted.vars.node_public_address is defined
+    - node_public_address | default('') | trim | length == 0
+  no_log: true
+
+- name: Drop the enrollment's working facts
+  set_fact:
+    _fcp_enroll_persisted: {}
+    _fcp_enroll_state_file: {}
+  no_log: true

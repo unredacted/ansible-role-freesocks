@@ -4,6 +4,8 @@
 # The role bootstraps the MACHINE and reports; FCP owns the panel and the
 # release to members (contract v2, FCP docs/servers.md "Node lifecycle"):
 #
+#   enroll   [fcp_enroll_code, the one-line installer] trade the code for this
+#            node's token (FCP's first call), keep it root-only, then deploy
 #   deploy   validate -> name and mode -> base packages, Docker ->
 #            resolve addresses -> enroll / report observations (PUT) ->
 #            fetch the machine configuration + node secret (POST bootstrap) ->
@@ -41,13 +43,37 @@
       - operation_mode in ['deploy', 'update', 'wipe']
     fail_msg: "operation_mode must be one of: deploy, update, wipe (got '{{ operation_mode }}')"
 
+# --- the one-line installer (README "Installing a node with one line") -----------
+# With an enrollment code (fcp_enroll_code), the code is traded for this node's
+# own token right after the preview's place below: the exchange is the role's
+# FIRST call to FCP, and the token is kept root-only on the machine before any
+# other (providers/fcp/enroll.yml). A later run on that machine, with neither a
+# code nor a token, uses the token kept there: read here, before the preview,
+# which may need it (reading a file only; tests/preview_guard.py checks it).
+
+- name: Refuse an enrollment code in a preview
+  assert:
+    that:
+      - not (freesocks_takeover_preview | bool) or fcp_enroll_code | default('') | length == 0
+    fail_msg: >-
+      A preview never trades an enrollment code (that would use it up): preview
+      without the code once the machine is enrolled, or run the installer.
+
+- name: Read the token an earlier enrollment kept on this machine
+  include_tasks: providers/fcp/enroll_state.yml
+  when:
+    - fcp_enroll_code | default('') | length == 0
+    - fcp_api_token | default('') | length == 0
+
 - name: Validate FCP settings
   assert:
     that:
       - fcp_api_url | length > 0
-      - fcp_api_token | length > 0
+      - fcp_api_token | length > 0 or fcp_enroll_code | default('') | length > 0
       - fcp_remnawave_panel_slug | length > 0
-    fail_msg: "fcp_api_url, fcp_api_token (vault) and fcp_remnawave_panel_slug are required"
+    fail_msg: >-
+      fcp_api_url, fcp_api_token (vault) and fcp_remnawave_panel_slug are
+      required (fcp_api_token comes from the enrollment with fcp_enroll_code)
 
 - name: Refuse an unencrypted FCP token in the inventory
   assert:
@@ -88,6 +114,12 @@
 - name: End the preview here
   meta: end_host
   when: freesocks_takeover_preview | bool
+
+# --- the one-line installer: the code for this node's token ----------------------
+
+- name: Trade the enrollment code for this node's token
+  include_tasks: providers/fcp/enroll.yml
+  when: fcp_enroll_code | default('') | length > 0
 
 # --- takeover: a node the role did not set up ------------------------------------
 # A first deploy on a machine that already runs a Remnawave node (an ADOPTED

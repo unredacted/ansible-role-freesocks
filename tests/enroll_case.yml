@@ -1,0 +1,57 @@
+---
+# tests/enroll_case.yml - one run of the role's enrollment step
+# (tasks/providers/fcp/enroll.yml) for tests/test_enroll.yml, from a clean
+# slate of the facts it sets. Not named test_*: tests/run.sh does not run it.
+#
+# Include vars: _code (fcp_enroll_code), optionally _url (fcp_api_url) and
+# _mode (operation_mode).
+# Facts published: _case_failed, _case_msg (the refusal, '' when none),
+# _state (the mock's state), _kept (the persisted file, parsed, {} when none),
+# _kept_text (its raw text), _kept_stat.
+
+- name: Clear what an earlier case set
+  set_fact:
+    fcp_api_token: ""
+    fcp_remnawave_panel_slug: "remnawave-primary"
+    node_name: ""
+    node_mode: ""
+    remnawave_caddy_email: ""
+    node_public_address: ""
+    _case_failed: false
+    _case_msg: ""
+  no_log: true
+
+- name: Run the enrollment step
+  block:
+    - name: Trade the code
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: providers/fcp/enroll.yml
+      vars:
+        fcp_enroll_code: "{{ _code }}"
+        fcp_api_url: "{{ _url | default(_mock) }}"
+        operation_mode: "{{ _mode | default('deploy') }}"
+  rescue:
+    - name: Keep the refusal
+      set_fact:
+        _case_failed: true
+        _case_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+- name: Read the mock's state
+  uri:
+    url: "{{ _mock }}/__state"
+    return_content: yes
+  register: _state_answer
+
+- name: Read the persisted file
+  stat:
+    path: "{{ fcp_enroll_state_file }}"
+    checksum_algorithm: sha256
+  register: _kept_stat
+
+- name: Keep what the case left
+  set_fact:
+    _state: "{{ _state_answer.json }}"
+    _kept_text: "{{ lookup('file', fcp_enroll_state_file) if _kept_stat.stat.exists else '' }}"
+    _kept: "{{ (lookup('file', fcp_enroll_state_file) | from_json) if _kept_stat.stat.exists else {} }}"
+  no_log: true

@@ -1,0 +1,21 @@
+---
+# tests/enroll_run.yml - a playbook of its own that tests/test_enroll.yml runs
+# with -vvv to read its OUTPUT: the role's enrollment step, given the code the
+# way the installer gives it (-e @enroll.json with fcp_enroll_code and
+# fcp_api_url), must never print the code or the token. Not named test_*.
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    operation_mode: deploy
+    _fcp_become: false
+    fcp_enroll_state_owner: ""
+  tasks:
+    - name: Enroll
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: providers/fcp/enroll.yml
+
+    - name: Say the run reached its end
+      debug:
+        msg: "enrolled as {{ node_name }} in mode {{ node_mode }}"

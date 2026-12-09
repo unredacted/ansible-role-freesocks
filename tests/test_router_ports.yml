@@ -95,7 +95,7 @@
     - name: Load the role (for its filters)
       import_role:
         name: ansible-role-freesocks
-        tasks_from: takeover/guard.yml
+        tasks_from: main.yml
       when: false
 
     # (p)

@@ -81,10 +81,11 @@
 
     - name: Note what Docker answered
       set_fact:
-        _takeover_docker:
-          readable: "{{ _takeover_host.can_talk_to_docker | default(false) | bool and _takeover_host.containers is defined }}"
-          socket: "{{ _takeover_socket.stat.exists }}"
-          error: "{{ '' if (_takeover_host.containers is defined) else (_takeover_host.msg | default('no answer')) }}"
+        # One expression: booleans stay booleans on ansible-core 2.14 too.
+        _takeover_docker: >-
+          {{ {'readable': (_takeover_host.can_talk_to_docker | default(false) | bool) and (_takeover_host.containers is defined),
+              'socket': _takeover_socket.stat.exists | bool,
+              'error': ('' if (_takeover_host.containers is defined) else (_takeover_host.msg | default('no answer')))} }}
 
     - name: Pick the containers that may be a node
       set_fact:

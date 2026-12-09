@@ -29,8 +29,8 @@ on every run. These filters decide when the one already on the node can stay.
         expiring        its certificate ends within min_days, or has ended;
         not_yet_valid   its certificate starts in the future (minted while
                         the panel's clock ran ahead);
-        cannot_check    no `cryptography` 40 or later on the controller to
-                        read it and check its signature.
+        cannot_check    no `cryptography` on the controller to read it and
+                        check its signature (38, Debian 12's, is enough).
       Only `kept` keeps the node's secret; every other code takes FCP's.
 
 Neither filter puts a secret into an error or a return value other than the
@@ -89,6 +89,33 @@ def _validity(cert):
     return before, after
 
 
+def _issued_by(cert, issuer):
+    """Whether issuer signed cert (and is named as its issuer).
+
+    cryptography 40 and later has verify_directly_issued_by; Debian 12 ships
+    38, where the node role runs on the machine itself (the one-line
+    installer), so the same check is made by hand there: the issuer's name,
+    then the signature over the TBS bytes with the issuer's public key.
+    Raises on a bad signature, like verify_directly_issued_by."""
+    if hasattr(cert, "verify_directly_issued_by"):
+        cert.verify_directly_issued_by(issuer)
+        return True
+    from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, padding, rsa
+
+    if cert.issuer != issuer.subject:
+        return False
+    pub = issuer.public_key()
+    if isinstance(pub, ec.EllipticCurvePublicKey):
+        pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(cert.signature_hash_algorithm))
+    elif isinstance(pub, rsa.RSAPublicKey):
+        pub.verify(cert.signature, cert.tbs_certificate_bytes, padding.PKCS1v15(), cert.signature_hash_algorithm)
+    elif isinstance(pub, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
+        pub.verify(cert.signature, cert.tbs_certificate_bytes)
+    else:
+        return False
+    return True
+
+
 def _node_cert_good_for(payload, min_days, now):
     """'kept', 'expiring', 'not_yet_valid', 'unreadable' or 'cannot_check' for the node's own certificate."""
     try:
@@ -96,16 +123,15 @@ def _node_cert_good_for(payload, min_days, now):
         from cryptography.hazmat.primitives import serialization
     except ImportError:
         return "cannot_check"
-    # The signature check needs verify_directly_issued_by (cryptography 40):
-    # without it a certificate from another CA of the same name would pass.
-    if not hasattr(x509.Certificate, "verify_directly_issued_by"):
-        return "cannot_check"
     try:
         node = x509.load_pem_x509_certificate(payload["nodeCertPem"].encode())
         ca = x509.load_pem_x509_certificate(payload["caCertPem"].encode())
         key = serialization.load_pem_private_key(payload["nodeKeyPem"].encode(), password=None)
         serialization.load_pem_public_key(payload["jwtPublicKey"].encode())
-        node.verify_directly_issued_by(ca)
+        # A certificate from another CA of the same name must not pass: the
+        # signature is checked, not only the issuer's name.
+        if not _issued_by(node, ca):
+            return "unreadable"
         spki = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
         if key.public_key().public_bytes(*spki) != node.public_key().public_bytes(*spki):
             return "unreadable"

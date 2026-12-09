@@ -447,7 +447,7 @@
               - _fw_backend == 'nftables'
               - not (_fw_effective | bool)
               - _fw_open == []
-              - _fw_report is none
+              - _fw_report is not mapping
             success_msg: "nftables: not in effect under auto, the report says nothing."
 
         - name: (n6) the set is in the table, only a drop rule mentions it
@@ -462,7 +462,7 @@
           assert:
             that:
               - not (_fw_effective | bool)
-              - _fw_report is none
+              - _fw_report is not mapping
             success_msg: "nftables: a mention of the set is not an accept."
 
         - name: (n7) the accept is in a chain off the input hook
@@ -477,7 +477,7 @@
           assert:
             that:
               - not (_fw_effective | bool)
-              - _fw_report is none
+              - _fw_report is not mapping
             success_msg: "nftables: an accept only counts on the input hook."
 
         - name: (n8) the accept with a counter, on the input hook
@@ -505,7 +505,7 @@
           assert:
             that:
               - _fw_backend == 'none'
-              - _fw_report is none
+              - _fw_report is not mapping
               - _new_calls | reject('match', '^(systemctl is-active|ufw status)') | list | length == 0
             success_msg: "none: nothing written, nothing claimed."
 
@@ -573,7 +573,7 @@
         - name: (x5) no report at all
           assert:
             that:
-              - _fw_report is none
+              - _fw_report is not mapping
             success_msg: "provider filter, nothing vouched: the report says nothing."
 
         # === UDP ===================================================================
@@ -915,7 +915,7 @@
           assert:
             that:
               - "'port=\"9443\"' in lookup('file', _service)"
-              - _fw_report is none
+              - _fw_report is not mapping
               - lookup('file', _marker).splitlines() == ['firewalld']
             success_msg: "switching to none: nothing still listed is closed."
 

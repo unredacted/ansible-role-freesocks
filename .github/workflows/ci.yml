@@ -94,3 +94,63 @@ jobs:
           nginx -v
       - name: Run the offline tests
         run: tests/run.sh
+
+  # The release tarball the one-line node installer downloads
+  # (scripts/build-release.py): built with its pinned collections, checked
+  # against the installer's contract (scripts/check-release.py), and built
+  # twice to the same bytes. A CI build under a placeholder version, never
+  # released (that is .github/workflows/release.yml, on a v2.x.y tag).
+  release-layout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the tarball
+        run: python3 scripts/build-release.py 2.0.0 --out dist
+      - name: Check its layout
+        run: python3 scripts/check-release.py dist/ansible-role-freesocks-2.0.0.tar.gz --version 2.0.0
+      - name: Check the build is reproducible
+        run: |
+          python3 scripts/build-release.py 2.0.0 --out dist-again
+          cmp dist/ansible-role-freesocks-2.0.0.tar.gz dist-again/ansible-role-freesocks-2.0.0.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-release
+          path: dist/
+          if-no-files-found: error
+
+  # The ansible-core each Debian ships, which the one-line installer runs the
+  # role with (12: 2.14, 13: 2.19), with the collections vendored in the
+  # tarball: the whole offline suite, then the tarball's local-run.yml the way
+  # the installer runs it (tests/release_smoke.sh).
+  debian:
+    needs: release-layout
+    runs-on: ubuntu-latest
+    # The suite alone ran ~14 min on a runner (2026-12-05).
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        debian: [bookworm, trixie]
+    container: debian:${{ matrix.debian }}
+    steps:
+      - name: Install Debian's ansible-core (what the installer installs, plus the tests' needs)
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            ansible-core ca-certificates curl tar python3 python3-requests git
+          ansible --version | head -1
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-release
+          path: dist
+      - name: Run the offline tests with the tarball's collections
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mkdir -p /tmp/release
+          tar -xzf dist/ansible-role-freesocks-2.0.0.tar.gz -C /tmp/release
+          export ANSIBLE_COLLECTIONS_PATH=/tmp/release/ansible-role-freesocks-2.0.0/collections
+          tests/run.sh
+      - name: Run the tarball's local-run.yml as the installer does
+        run: tests/release_smoke.sh dist/ansible-role-freesocks-2.0.0.tar.gz

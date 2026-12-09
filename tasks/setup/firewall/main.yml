@@ -25,7 +25,8 @@
 #   _fw_effective  the role's object takes effect on this host
 #   _fw_open       the keys the role's object lets in, read back from the host
 #   _fw_report     the applied report's `firewall` ({ports: [{port, protocol}]}),
-#                  or none when the role can claim nothing (the field is left out)
+#                  or none when the role can claim nothing (the field is left out;
+#                  ansible-core 2.14 makes that none '', so read it with `is mapping`)
 #   _fw_changed    whether this pass changed the host
 
 # A port that is not one (outside 1-65535, not a number) stops the run here
