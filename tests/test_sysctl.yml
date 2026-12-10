@@ -3,7 +3,8 @@
 #
 # Offline test of tasks/setup/sysctl.yml against a fake kernel (a `sysctl` and
 # a `modprobe` on PATH that keep their state in a JSON file):
-#   (a) the default raises rmem_max/wmem_max to 16 MiB in the role's drop-in
+#   (a) the default raises rmem_max/wmem_max to 16 MiB and rmem_default to
+#       4 MiB in the role's drop-in
 #       and applies it at once; (b) a second run changes nothing; (c) a run
 #       that wrote the file but never applied it applies on the next run;
 #   (d) a larger limit the machine already has is kept (raise only);
@@ -19,7 +20,7 @@
 #       it; (k) TIME_WAIT reuse (on by default) is in the drop-in and the
 #       kernel, applied again when the kernel lost it, and off leaves the
 #       drop-in while the kernel keeps it until the next boot; (i) with all
-#       three off the drop-in is removed.
+#       four off the drop-in is removed.
 # (a)-(d) run with BBR off, to look at the buffers alone.
 #
 # Run: ansible-playbook tests/test_sysctl.yml
@@ -39,6 +40,7 @@
       values:
         net.core.rmem_max: "212992"
         net.core.wmem_max: "212992"
+        net.core.rmem_default: "212992"
         net.core.default_qdisc: pfifo_fast
         net.ipv4.tcp_congestion_control: cubic
         net.ipv4.tcp_available_congestion_control: "reno cubic"
@@ -176,6 +178,8 @@
               - "'tcp_congestion_control' not in lookup('file', node_sysctl_file)"
               - _k['values']['net.core.rmem_max'] == '16777216'
               - _k['values']['net.core.wmem_max'] == '16777216'
+              - "'net.core.rmem_default = 4194304' in lookup('file', node_sysctl_file)"
+              - _k['values']['net.core.rmem_default'] == '4194304'
               - _k['values']['net.ipv4.tcp_congestion_control'] == 'cubic'
               - "'net.ipv4.tcp_tw_reuse = 1' in lookup('file', node_sysctl_file)"
               - _k['values']['net.ipv4.tcp_tw_reuse'] == '1'
@@ -213,7 +217,7 @@
         - name: (d) a machine with a larger receive limit already
           copy:
             dest: "{{ _state_file }}"
-            content: "{{ _kernel_default | combine({'values': {'net.core.rmem_max': '33554432'}}, recursive=true) | to_nice_json }}"
+            content: "{{ _kernel_default | combine({'values': {'net.core.rmem_max': '33554432', 'net.core.rmem_default': '8388608'}}, recursive=true) | to_nice_json }}"
         - name: (d) run
           include_role:
             name: ansible-role-freesocks
@@ -224,6 +228,8 @@
               - "'net.core.rmem_max = 33554432' in lookup('file', node_sysctl_file)"
               - "'net.core.wmem_max = 16777216' in lookup('file', node_sysctl_file)"
               - (lookup('file', _state_file) | from_json)['values']['net.core.rmem_max'] == '33554432'
+              - "'net.core.rmem_default = 8388608' in lookup('file', node_sysctl_file)"
+              - (lookup('file', _state_file) | from_json)['values']['net.core.rmem_default'] == '8388608'
             success_msg: "raise only."
 
         - name: (e) a kernel with its usual settings and three interfaces
@@ -443,12 +449,13 @@
               - (lookup('file', _state_file) | from_json)['values']['net.ipv4.tcp_tw_reuse'] == '1'
             success_msg: "off: the line leaves the drop-in."
 
-        - name: (i) all three off
+        - name: (i) all four off
           include_role:
             name: ansible-role-freesocks
             tasks_from: setup/sysctl.yml
           vars:
             node_quic_buffers: false
+            node_udp_buffers: false
             node_tcp_bbr: false
             node_tcp_tw_reuse: false
         - name: (i) the drop-in and the module file are gone
