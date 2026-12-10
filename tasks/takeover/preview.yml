@@ -70,6 +70,7 @@
     - net/ipv4/tcp_congestion_control
     - net/core/default_qdisc
     - net/ipv4/tcp_tw_reuse
+    - net/core/rmem_default
   register: _preview_sysctl
   failed_when: false
 
@@ -332,7 +333,7 @@
                        'public_v4': _public_v4 | default(''), 'public_v6': _public_v6 | default('')},
           'compose': _preview_compose, 'image': remnawave_node_image,
           'packages': _preview_packages,
-          'sysctl': dict(['rmem_max', 'wmem_max', 'tcp_congestion_control', 'default_qdisc', 'tcp_tw_reuse']
+          'sysctl': dict(['rmem_max', 'wmem_max', 'tcp_congestion_control', 'default_qdisc', 'tcp_tw_reuse', 'rmem_default']
                          | zip(_preview_sysctl.results | map(attribute='content', default='') | map('b64decode') | map('trim'))),
           'sysctl_dropin': ((_preview_kernel_files.results[0].content | b64decode)
                             if (_preview_kernel_files.results[0].content is defined) else None),
@@ -355,6 +356,7 @@
                     'certificate': ((_preview_caddy_cert.matched | default(0)) > 0)
                                    or ((_preview_nginx_acme.matched | default(0)) > 0)},
           'settings': {'quic_buffers': node_quic_buffers | bool, 'quic_bytes': node_quic_buffer_bytes | int,
+                       'udp_buffers': node_udp_buffers | bool, 'udp_bytes': node_udp_buffer_bytes | int,
                        'bbr': node_tcp_bbr | bool, 'tw_reuse': node_tcp_tw_reuse | bool,
                        'front_tuning': remnawave_front_kernel_tuning | bool,
                        'sysctl_file': node_sysctl_file, 'front_sysctl_file': remnawave_front_sysctl_file,

@@ -442,6 +442,10 @@ def fcp_takeover_report(r):
             now = sy.get(key) or ""
             if not now.isdigit() or int(now) < int(st.get("quic_bytes") or 0):
                 k.append("%s %s -> %s" % (key, now or "?", st.get("quic_bytes")))
+    if st.get("udp_buffers"):
+        now = sy.get("rmem_default") or ""
+        if not now.isdigit() or int(now) < int(st.get("udp_bytes") or 0):
+            k.append("rmem_default %s -> %s" % (now or "?", st.get("udp_bytes")))
     if st.get("bbr"):
         if sy.get("tcp_congestion_control") != "bbr":
             k.append("tcp_congestion_control %s -> bbr" % (sy.get("tcp_congestion_control") or "?"))
@@ -457,6 +461,9 @@ def fcp_takeover_report(r):
         for key in ("rmem_max", "wmem_max"):
             now = sy.get(key) or ""
             want["net.core." + key] = str(max(int(now) if now.isdigit() else 0, int(st.get("quic_bytes") or 0)))
+    if st.get("udp_buffers"):
+        now = sy.get("rmem_default") or ""
+        want["net.core.rmem_default"] = str(max(int(now) if now.isdigit() else 0, int(st.get("udp_bytes") or 0)))
     if st.get("bbr"):
         want.update({"net.core.default_qdisc": "fq", "net.ipv4.tcp_congestion_control": "bbr"})
     if st.get("tw_reuse"):
