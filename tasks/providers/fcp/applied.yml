@@ -19,6 +19,12 @@
 # false where freesocks_warp_egress is off. FCP turns the route on only once
 # every Freedom node of the backend reported ready at its current revision.
 #
+# `nodeResolver: {ready, port}`: the node-local resolver (setup/resolver.yml),
+# ready only when unbound runs on loopback only and answered a query during
+# this run; false where freesocks_node_resolver is off or port 53 was taken.
+# FCP points Xray at it only once every node of the backend reported ready at
+# its current revision. Left out when the run did not handle it.
+#
 # `routerPortsFree`: the ports of FCP's cover-site router range nothing
 # listens on (setup/router_ports.yml), sorted. FCP turns a router on only once
 # every role-run node of the profile reported its port free at its current
@@ -72,6 +78,8 @@
                                else (_fcp_bootstrap.egress.warp.port | default(40000))) | int}}
                    if (_fcp_bootstrap.egress is defined and _fcp_bootstrap.egress is mapping
                        and _fcp_bootstrap.egress.warp is defined and _fcp_bootstrap.egress.warp is mapping) else {})
+         | combine({'nodeResolver': {'ready': _resolver_report.ready | bool, 'port': _resolver_report.port | int}}
+                   if (_resolver_report is defined and _resolver_report is mapping) else {})
          | combine({'routerPortsFree': _router_ports_scan.free | map('int') | sort}
                    if (_router_ports_scan is defined and _router_ports_scan is mapping
                        and (_router_ports_scan.ok | bool)) else {}) }}

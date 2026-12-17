@@ -179,6 +179,36 @@
     - "{{ freesocks_warp_sysctl_file }}"
   become: yes
 
+# The node-local resolver goes entirely: unbound purged and the role's config
+# removed (dns-root-data, the DNSSEC anchor, is left: other programs read it).
+# Only an unbound the role set up (its config is there).
+- name: Look for the role's unbound config
+  stat:
+    path: "{{ freesocks_node_resolver_conf }}"
+  register: _resolver_ours
+  become: yes
+
+- name: Remove the node-local resolver
+  when: _resolver_ours.stat.exists
+  become: yes
+  block:
+    - name: Remove unbound
+      apt:
+        name: unbound
+        state: absent
+        purge: yes
+
+    - name: Remove the role's unbound config
+      file:
+        path: "{{ freesocks_node_resolver_conf }}"
+        state: absent
+
+    - name: Let unbound-resolvconf go
+      systemd:
+        name: unbound-resolvconf
+        masked: no
+      failed_when: false
+
 # The drop-in that held FCP's router ports back (setup/router_ports.yml),
 # whatever else this node ran. The kernel keeps them back until the next boot.
 - name: Remove the router ports' sysctl drop-in

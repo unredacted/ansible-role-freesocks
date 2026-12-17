@@ -1,0 +1,53 @@
+---
+# tasks/setup/resolver_absent.yml - this node runs no node-local resolver
+# (freesocks_node_resolver off). FCP stops pointing Xray at a resolver whose
+# node reports it not ready; the report says so (_resolver_report ready
+# false). Stop, disable and MASK unbound (the package's postinst starts it on
+# every upgrade, and unattended-upgrades runs those). The package and the
+# role's config are left, as nginx_absent.yml leaves nginx: resolver.yml
+# unmasks it; a wipe removes it.
+#
+# Only an unbound the role set up (its config is there): one installed on the
+# machine for anything else is left alone.
+
+- name: Report the resolver not ready (switched off)
+  set_fact:
+    _resolver_report: {ready: false, port: 53}
+
+- name: Look for the role's unbound config
+  stat:
+    path: "{{ freesocks_node_resolver_conf }}"
+  register: _resolver_ours
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Take the resolver out of the way
+  when: _resolver_ours.stat.exists
+  block:
+    - name: Look at unbound
+      command: systemctl is-enabled unbound
+      register: _resolver_gone_enabled
+      changed_when: false
+      failed_when: false
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Look at whether unbound runs
+      command: systemctl is-active unbound
+      register: _resolver_gone_active
+      changed_when: false
+      failed_when: false
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Stop unbound
+      command: systemctl stop unbound
+      become: "{{ _fcp_become | default(true) }}"
+      when: _resolver_gone_active.stdout | trim == 'active'
+
+    - name: Disable unbound
+      command: systemctl disable unbound
+      become: "{{ _fcp_become | default(true) }}"
+      when: _resolver_gone_enabled.stdout | trim not in ['masked', 'disabled', '']
+
+    - name: Mask unbound
+      command: systemctl mask unbound
+      become: "{{ _fcp_become | default(true) }}"
+      when: _resolver_gone_enabled.stdout | trim not in ['masked', '']

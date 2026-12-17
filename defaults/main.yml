@@ -423,6 +423,44 @@ freesocks_warp_limit_nofile: 1048576
 # keeps holding the port back until the next boot.
 freesocks_warp_sysctl_file: /etc/sysctl.d/62-freesocks-warp.conf
 
+# --- Node-local DNS resolver (every node; tasks/setup/resolver.yml) -------------
+# unbound on loopback only (127.0.0.1:53 and [::1]:53), resolving recursively from
+# the root, with no query log. Members' DNS and Freedom's own lookups can then be
+# answered on the node instead of by a public resolver: FCP owns the Xray side
+# (a DNS outbound for port 53 and the profile's `dns` section) and turns it on per
+# backend only once every node reported the resolver ready. The node's own system
+# resolver (systemd-resolved, /etc/resolv.conf) is left as it is.
+#   on   set up, checked, reported (`nodeResolver` in the applied report)
+#   off  never set up; one an earlier run set up is stopped, disabled and masked.
+#        The report then answers ready false, so FCP keeps using what it did.
+freesocks_node_resolver: "on"
+# The role's unbound config (a drop-in of Debian's /etc/unbound/unbound.conf):
+# also what marks an unbound as the role's own.
+freesocks_node_resolver_conf: /etc/unbound/unbound.conf.d/freesocks.conf
+# Caches (unbound sizes) and threads (at most this many, one per vCPU below it).
+freesocks_node_resolver_msg_cache: 64m
+freesocks_node_resolver_rrset_cache: 128m
+freesocks_node_resolver_max_threads: 4
+# Answers carrying these addresses are dropped, so a public name cannot point
+# Freedom at the node itself, its overlay or a private network.
+freesocks_node_resolver_private_addresses:
+  - 0.0.0.0/8
+  - 10.0.0.0/8
+  - 100.64.0.0/10
+  - 127.0.0.0/8
+  - 169.254.0.0/16
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - ::1/128
+  - ::ffff:0:0/96
+  - fc00::/7
+  - fe80::/10
+# The run asks the resolver for this name before it reports it ready (an A
+# record), this many times, this many seconds apart.
+freesocks_node_resolver_probe_name: example.com
+freesocks_node_resolver_probe_tries: 6
+freesocks_node_resolver_probe_delay: 5
+
 # --- FCP's cover-site router ports ------------------------------------------------
 # FCP's per-name REALITY cover-site router binds a loopback port of this range
 # on every node of a config profile (FCP lib/backend/sniRouter.ts

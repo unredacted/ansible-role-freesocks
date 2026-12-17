@@ -1,0 +1,137 @@
+---
+# tasks/setup/resolver.yml - the node-local DNS resolver (freesocks_node_resolver
+# on): unbound on loopback only, recursive from the root, DNSSEC, no query log.
+# FCP owns the Xray side (a DNS outbound that takes members' port-53 queries,
+# and the profile's `dns` section for Freedom's own lookups) and turns it on
+# per backend once every node reported the resolver ready; until then nothing
+# uses it. The node's own system resolver is left as it is.
+#
+#   1. Who holds port 53 already: another program on 127.0.0.1, ::1 or every
+#      address keeps unbound from starting there, so the run reports the
+#      resolver not ready and goes on (systemd-resolved's 127.0.0.53/.54
+#      stubs take nothing from it).
+#   2. The DNSSEC root anchor (dns-root-data: without it Debian's unbound
+#      does not start), then the role's config BEFORE the package, so the
+#      package's first start already listens on loopback only.
+#   3. unbound-resolvconf masked: where resolvconf is installed it would make
+#      unbound the machine's own resolver, which is not this role's call.
+#   4. resolver_check.yml: running, loopback only (anything else stops
+#      unbound and the play), answering; publishes _resolver_report.
+
+- name: Read who listens on port 53
+  command: ss -Hlntup
+  register: _resolver_ss_before
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Settle whether port 53 is free for the resolver
+  set_fact:
+    _resolver_holders: "{{ _resolver_ss_before.stdout_lines | default([]) | resolver_port_holders }}"
+    _resolver_ss_ok: "{{ _resolver_ss_before.rc | default(1) == 0 }}"
+
+- name: Note a port 53 another program holds
+  debug:
+    msg: >-
+      Port 53 on loopback is held by {{ _resolver_holders | join(', ') }}: the
+      node-local resolver is not set up on {{ node_name }}, and the report
+      says it is not ready.
+  when: _resolver_holders | length > 0
+
+- name: Note listeners that could not be read
+  debug:
+    msg: >-
+      ss could not list the listeners ({{ (_resolver_ss_before.stderr | default('')) | trim | truncate(200) }}):
+      the node-local resolver is not set up on {{ node_name }}.
+  when: not (_resolver_ss_ok | bool)
+
+- name: Report the resolver not ready (port 53 not free)
+  set_fact:
+    _resolver_report: {ready: false, port: 53}
+  when: _resolver_holders | length > 0 or not (_resolver_ss_ok | bool)
+
+- name: Set up unbound
+  when:
+    - _resolver_holders | length == 0
+    - _resolver_ss_ok | bool
+  block:
+    - name: Look for a default IPv6 route
+      command: ip -6 route show default
+      register: _resolver_v6_route
+      changed_when: false
+      failed_when: false
+
+    - name: Settle whether unbound asks over IPv6
+      set_fact:
+        _resolver_ipv6: "{{ (_resolver_v6_route.stdout | default('')) | trim | length > 0 }}"
+
+    - name: Install the DNSSEC root anchor
+      apt:
+        name: dns-root-data
+        state: present
+        install_recommends: no
+      become: yes
+
+    - name: Ensure the unbound config directory
+      file:
+        path: "{{ freesocks_node_resolver_conf | dirname }}"
+        state: directory
+        mode: '0755'
+      become: yes
+
+    - name: Write the role's unbound config
+      template:
+        src: unbound/freesocks.conf.j2
+        dest: "{{ freesocks_node_resolver_conf }}"
+        mode: '0644'
+      become: yes
+      register: _resolver_conf
+
+    # resolver_absent.yml masks it on a node switched off; the package's
+    # postinst starts it on an install or upgrade.
+    - name: Unmask unbound
+      systemd:
+        name: unbound
+        masked: no
+      become: yes
+      failed_when: false
+
+    - name: Install unbound
+      apt:
+        name: unbound
+        state: present
+        install_recommends: no
+      become: yes
+
+    - name: Keep unbound from becoming the machine's own resolver
+      systemd:
+        name: unbound-resolvconf
+        enabled: no
+        masked: yes
+      become: yes
+      failed_when: false
+
+    - name: Check the unbound config
+      command: unbound-checkconf
+      changed_when: false
+      become: yes
+
+    - name: Start unbound
+      systemd:
+        name: unbound
+        state: started
+        enabled: yes
+      become: yes
+      register: _resolver_started
+
+    - name: Restart unbound with the role's config
+      systemd:
+        name: unbound
+        state: restarted
+      become: yes
+      when:
+        - _resolver_conf is changed
+        - _resolver_started is not changed
+
+    - name: Check the resolver
+      include_tasks: setup/resolver_check.yml

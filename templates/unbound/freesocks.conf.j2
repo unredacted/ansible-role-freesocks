@@ -1,0 +1,33 @@
+# Managed by ansible-role-freesocks.
+# The node-local resolver (tasks/setup/resolver.yml): loopback only, recursive
+# from the root, DNSSEC through Debian's root-auto-trust-anchor-file.conf, no
+# query log.
+server:
+    interface: 127.0.0.1
+    interface: ::1
+    port: 53
+    access-control: 127.0.0.0/8 allow
+    access-control: ::1/128 allow
+    do-ip4: yes
+    do-ip6: {{ 'yes' if (_resolver_ipv6 | default(true) | bool) else 'no' }}
+    num-threads: {{ [[ansible_processor_vcpus | default(1) | int, 1] | max, freesocks_node_resolver_max_threads | int] | min }}
+    so-reuseport: yes
+    verbosity: 0
+    log-queries: no
+    log-replies: no
+    log-servfail: no
+    log-local-actions: no
+    hide-identity: yes
+    hide-version: yes
+    qname-minimisation: yes
+    aggressive-nsec: yes
+    minimal-responses: yes
+    prefetch: yes
+    serve-expired: yes
+    serve-expired-ttl: 3600
+    msg-cache-size: {{ freesocks_node_resolver_msg_cache }}
+    rrset-cache-size: {{ freesocks_node_resolver_rrset_cache }}
+    edns-buffer-size: 1232
+{% for net in freesocks_node_resolver_private_addresses %}
+    private-address: {{ net }}
+{% endfor %}

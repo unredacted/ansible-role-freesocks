@@ -259,6 +259,17 @@
         - _warp_asked | bool
         - freesocks_warp_egress == 'off'
 
+    # The node-local resolver: after the node starts, so a resolver that will
+    # not come up never keeps the node down; before the report, which says
+    # whether it is ready. Nothing uses it until FCP points Xray at it.
+    - name: Take down an earlier run's node-local resolver (switched off)
+      include_tasks: setup/resolver_absent.yml
+      when: freesocks_node_resolver | string | lower in ['off', 'false', 'no']
+
+    - name: Set up the node-local resolver
+      include_tasks: setup/resolver.yml
+      when: freesocks_node_resolver | string | lower not in ['off', 'false', 'no']
+
     # After the node and the WARP proxy are up: the scan sees what listens
     # once the run is done, and the drop-in is written after the WARP one.
     - name: Hold FCP's router ports back and read which are free
