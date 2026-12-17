@@ -343,7 +343,12 @@
               # the anchor and the config before the package's first start
               - "_s_setup.find('name: dns-root-data') < _s_setup.find('name: Install unbound')"
               - "_s_setup.find('src: unbound/freesocks.conf.j2') < _s_setup.find('name: Install unbound')"
-              - "_s_setup.find('name: unbound-resolvconf') > 0"
+              # unbound-resolvconf masked before the package can start unbound
+              - "_s_setup.find('systemctl mask unbound-resolvconf.service') > 0"
+              - "_s_setup.find('systemctl mask unbound-resolvconf.service') < _s_setup.find('name: Install unbound')"
+              - "_s_setup.find('command: systemctl stop unbound-resolvconf') < _s_setup.find('systemctl mask unbound-resolvconf.service')"
+              # starting is tracked apart from enabling, so a changed config restarts
+              - "_s_setup.find('name: Enable unbound') < _s_setup.find('name: Start unbound')"
               - "_s_setup.find('setup/resolver_check.yml') > _s_setup.find('name: Start unbound')"
               # after the node starts, before the report
               - "_s_main.find('setup/resolver.yml') > _s_main.find('include_tasks: setup/remnawave.yml')"

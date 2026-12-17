@@ -13,7 +13,8 @@
 #   2. The DNSSEC root anchor (dns-root-data: without it Debian's unbound
 #      does not start), then the role's config BEFORE the package, so the
 #      package's first start already listens on loopback only.
-#   3. unbound-resolvconf masked: where resolvconf is installed it would make
+#   3. unbound-resolvconf stopped and masked BEFORE the package: where
+#      resolvconf is installed, unbound's start would also start it and make
 #      unbound the machine's own resolver, which is not this role's call.
 #   4. resolver_check.yml: running, loopback only (anything else stops
 #      unbound and the play), answering; publishes _resolver_report.
@@ -87,6 +88,36 @@
       become: yes
       register: _resolver_conf
 
+    # Before the package: where resolvconf is installed, unbound's start also
+    # starts unbound-resolvconf, which makes unbound the machine's own
+    # resolver. Stopped first (its stop takes unbound back out of resolvconf,
+    # on a machine an earlier install already changed), then masked, so the
+    # package's first start cannot pull it in. `systemctl mask` also masks a
+    # unit that is not installed yet.
+    - name: Look at unbound-resolvconf
+      command: systemctl is-active unbound-resolvconf
+      register: _resolver_rc_active
+      changed_when: false
+      failed_when: false
+      become: yes
+
+    - name: Stop unbound-resolvconf
+      command: systemctl stop unbound-resolvconf
+      become: yes
+      when: _resolver_rc_active.stdout | trim == 'active'
+
+    - name: Look at whether unbound-resolvconf is masked
+      command: systemctl is-enabled unbound-resolvconf
+      register: _resolver_rc_enabled
+      changed_when: false
+      failed_when: false
+      become: yes
+
+    - name: Keep unbound from becoming the machine's own resolver
+      command: systemctl mask unbound-resolvconf.service
+      become: yes
+      when: _resolver_rc_enabled.stdout | trim != 'masked'
+
     # resolver_absent.yml masks it on a node switched off; the package's
     # postinst starts it on an install or upgrade.
     - name: Unmask unbound
@@ -103,24 +134,23 @@
         install_recommends: no
       become: yes
 
-    - name: Keep unbound from becoming the machine's own resolver
-      systemd:
-        name: unbound-resolvconf
-        enabled: no
-        masked: yes
-      become: yes
-      failed_when: false
-
     - name: Check the unbound config
       command: unbound-checkconf
       changed_when: false
       become: yes
 
+    - name: Enable unbound
+      systemd:
+        name: unbound
+        enabled: yes
+      become: yes
+
+    # Tracked apart from enabling: `changed` here means unbound was not
+    # running and has just started on the config above.
     - name: Start unbound
       systemd:
         name: unbound
         state: started
-        enabled: yes
       become: yes
       register: _resolver_started
 
