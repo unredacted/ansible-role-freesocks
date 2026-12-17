@@ -365,9 +365,9 @@
   connection: local
   gather_facts: false
   vars:
-    _port: 8831
-    _mock: "http://127.0.0.1:8831"
-    fcp_api_url: "http://127.0.0.1:8831"
+    _port: 8837
+    _mock: "http://127.0.0.1:8837"
+    fcp_api_url: "http://127.0.0.1:8837"
     fcp_api_token: "fsv1_test_token_for_the_mock"
     fcp_remnawave_panel_slug: "panel-a"
     fcp_role_contract_version: 2
