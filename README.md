@@ -421,7 +421,7 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `node_quic_buffers`, `node_tcp_bbr`, … |                       | See [Kernel settings](#kernel-settings)                                   |
 | `freesocks_warp_*`                    |                        | See [WARP egress](#warp-egress-freedom-nodes)                             |
 | `fcp_registration_retries` / `_delay` | `60` / `5`             | Polling the node's view                                                   |
-| `remnawave_node_image`                | `remnawave/node:3.4.2` | The node container                                                        |
+| `remnawave_node_image`                | `remnawave/node:3.4.6` | The node container                                                        |
 | `remnawave_node_rotate_secret`        | `false`                | Write FCP's new node secret even though the node's own is still good (recreates the container) |
 | `remnawave_node_secret_min_days`      | `30`                   | The node's secret is replaced when its certificate has fewer days left    |
 | `remnawave_docker_hub_*`, `remnawave_node_image_pull_backoff` |  | See [Pulling the node image](#pulling-the-node-image)                 |
