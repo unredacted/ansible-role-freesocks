@@ -221,7 +221,16 @@ node_sysctl_modules_file: "/etc/modules-load.d/freesocks-node.conf"
 node_sysctl_previous_file: "/etc/sysctl.d/60-freesocks-node.previous"
 
 # --- the remnanode container ------------------------------------------------
-remnawave_node_image: "remnawave/node:3.4.2"
+# 3.4.6 bundles Xray-core v26.11.9. Nodes stayed on 3.4.2 (Xray v26.7.28) while
+# sing-box removed the X25519MLKEM768 key share that a REALITY server from Xray
+# v26.9.8 on requires; sing-box sends it from v1.14.5, and FCP proves this exact
+# Xray release in its compat jobs (its scripts/compat/node-image-xray.sh). Read a
+# candidate's Xray before moving this:
+#   docker run --rm --entrypoint xray remnawave/node:<version> version
+# A live node moves on its next deploy or update run: the compose file renders
+# the new image and the container is recreated (members reconnect; there is no
+# automatic rollback, so move one node at a time and watch it come back).
+remnawave_node_image: "remnawave/node:3.4.6"
 remnawave_node_install_dir: "/opt/remnanode"
 remnawave_log_dir: "/var/log/remnanode"
 # The 3.x node's nftables plugins log client IPs by default: kept OFF (no-log posture).

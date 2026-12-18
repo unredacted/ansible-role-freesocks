@@ -45,6 +45,9 @@
       - "192.0.2.11 registry-1.docker.io"
       - "192.0.2.20 auth.docker.io"
     _image: "remnawave/node:3.4.2"
+    # The image under test, set here rather than read from defaults/main.yml:
+    # the scenarios below seed exactly this tag.
+    remnawave_node_image: "{{ _image }}"
     operation_mode: deploy
     # One short wait (the wait itself is exercised), one retry without.
     remnawave_node_image_pull_backoff: [1, 0]
