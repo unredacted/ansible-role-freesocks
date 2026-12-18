@@ -73,6 +73,10 @@ carries `egress: {warp: {port}}` (a Privacy node's never does), and an applied
 report may carry `egressWarp: {ready: bool, port: int}`; any other shape is
 refused. Reports keep it as `egressWarp` (None when absent).
 
+Any applied report may carry `nodeResolver: {ready: bool, port: int}` (the
+node-local resolver); any other shape is refused. Reports keep it as
+`nodeResolver` (None when absent).
+
 Any applied report may carry `routerPortsFree`: the cover-site router ports
 nothing listens on, as FCP's contract takes it (a list of at most 200 integers
 from 1 to 65535; FCP keeps those of its range). Any other shape is refused.
@@ -155,7 +159,7 @@ STATE = {
     "tokens": {},  # token -> {"scopes": [...], "boundary": {...} | None}
     "secrets_served": 0,
     "port_changes": [],  # [{id, key, port, protocol, state: waiting|confirmed|settled}]
-    "applied_reports": [],  # [{name, firewall, egressWarp, routerPortsFree}]
+    "applied_reports": [],  # [{name, firewall, egressWarp, routerPortsFree, nodeResolver}]
     "egress": None,  # {"port": 40000} while the backend provisions WARP egress
     "confirmations": [],  # [{id, name, port, protocol}]
     "put_bodies": [],  # [{name, machineName}] (what each enrollment PUT carried)
@@ -252,6 +256,20 @@ def _egress_report(body):
     if not isinstance(e["port"], int) or isinstance(e["port"], bool):
         raise ValueError("egressWarp.port")
     return e
+
+
+def _resolver_report(body):
+    """The applied report's `nodeResolver`: None when absent; raises on a bad shape."""
+    if "nodeResolver" not in body:
+        return None
+    r = body["nodeResolver"]
+    if not isinstance(r, dict) or set(r) != {"ready", "port"}:
+        raise ValueError("nodeResolver")
+    if not isinstance(r["ready"], bool):
+        raise ValueError("nodeResolver.ready")
+    if not isinstance(r["port"], int) or isinstance(r["port"], bool) or not 1 <= r["port"] <= 65535:
+        raise ValueError("nodeResolver.port")
+    return r
 
 
 def _router_report(body):
@@ -684,6 +702,7 @@ class Handler(BaseHTTPRequestHandler):
                 reported = _firewall_report(body)
                 egress_warp = _egress_report(body)
                 router_free = _router_report(body)
+                node_resolver = _resolver_report(body)
             except ValueError as e:
                 return self._error(400, "validation", f"The applied report is not usable: {e}")
             if i["retirement"]:
@@ -696,7 +715,8 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("nodeStarted") is not True:
                 return self._error(400, "validation", "nodeStarted")
             STATE["applied_reports"].append(
-                {"name": i["name"], "firewall": reported, "egressWarp": egress_warp, "routerPortsFree": router_free}
+                {"name": i["name"], "firewall": reported, "egressWarp": egress_warp, "routerPortsFree": router_free,
+                 "nodeResolver": node_resolver}
             )
             # The firewall report holds whatever the revision (a re-report too).
             for c in STATE["port_changes"]:

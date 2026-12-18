@@ -1,0 +1,79 @@
+---
+# tasks/setup/resolver_check.yml - is the node-local resolver ready (included by
+# resolver.yml after unbound is set up). Publishes _resolver_report: {ready,
+# port}, what the applied report sends FCP as `nodeResolver`.
+#
+# Ready = unbound runs, listens on 127.0.0.1:53 (and ::1:53 where the machine
+# has IPv6 on loopback), nowhere else, and answers an A query for
+# freesocks_node_resolver_probe_name. A listener on any other address stops
+# unbound and the play: the resolver must never answer the network. One that
+# runs but does not answer is reported not ready, and the run goes on.
+
+- name: Wait for unbound to run
+  command: systemctl is-active unbound
+  register: _resolver_active
+  changed_when: false
+  failed_when: false
+  until: _resolver_active.stdout | trim == 'active'
+  retries: 5
+  delay: "{{ freesocks_node_resolver_probe_delay | int }}"
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Read unbound's listeners
+  command: ss -Hlntup
+  register: _resolver_ss
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Settle where unbound listens
+  set_fact:
+    _resolver_stray: "{{ _resolver_ss.stdout_lines | default([]) | resolver_stray_listeners }}"
+    _resolver_loopback: "{{ _resolver_ss.stdout_lines | default([]) | resolver_loopback_listeners }}"
+
+- name: Stop unbound listening beyond loopback
+  when: _resolver_stray | length > 0
+  block:
+    - name: Stop unbound
+      command: systemctl stop unbound
+      become: "{{ _fcp_become | default(true) }}"
+
+    - name: Fail on unbound listening beyond loopback
+      fail:
+        msg: >-
+          unbound listened on {{ _resolver_stray | join(', ') }}, beyond
+          loopback: it was stopped. Look at the files in
+          {{ freesocks_node_resolver_conf | dirname }} for an interface line
+          that is not the role's.
+
+- name: Ask the resolver for a name
+  script: "{{ _resolver_probe_script | default(role_path ~ '/files/dns_probe.py') }} 127.0.0.1 {{ _resolver_probe_port | default(53) | int }} {{ freesocks_node_resolver_probe_name }}"
+  args:
+    executable: python3
+  register: _resolver_probe
+  changed_when: false
+  failed_when: false
+  until: _resolver_probe.rc | default(1) == 0
+  retries: "{{ [freesocks_node_resolver_probe_tries | int - 1, 0] | max }}"
+  delay: "{{ freesocks_node_resolver_probe_delay | int }}"
+  when:
+    - _resolver_active.stdout | trim == 'active'
+    - "'127.0.0.1' in _resolver_loopback"
+
+- name: Publish the resolver report
+  set_fact:
+    _resolver_report: >-
+      {{ {'ready': (_resolver_active.stdout | trim == 'active')
+                   and ('127.0.0.1' in _resolver_loopback)
+                   and (_resolver_probe.rc | default(1) == 0),
+          'port': 53} }}
+
+- name: Note a resolver that is not ready
+  debug:
+    msg: >-
+      The node-local resolver on {{ node_name }} is not ready
+      (running: {{ _resolver_active.stdout | trim | default('unknown', true) }};
+      loopback listeners: {{ _resolver_loopback | join(', ') | default('none', true) }};
+      answer: {{ (_resolver_probe.stdout | default('not asked')) | trim | truncate(120) }}).
+      The report says so, and FCP keeps using what it did for this backend.
+  when: not (_resolver_report.ready | bool)

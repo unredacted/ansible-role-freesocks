@@ -1,0 +1,496 @@
+---
+# tests/test_resolver.yml
+#
+# Offline test of the node-local DNS resolver (tasks/setup/resolver*.yml):
+#   (f) the listener filters (filter_plugins/resolver_listeners.py): another
+#       program on 127.0.0.1, ::1 or every address holds port 53,
+#       systemd-resolved's stubs do not; unbound beyond loopback is stray;
+#   (r) the config renders loopback only, no query log, the private
+#       addresses dropped, threads capped, IPv6 asked only with a route;
+#   against a fake host (tests/fake_resolver.py behind `systemctl`, `ss` and
+#   `ip`, a fake DNS server for the probe):
+#   (p) port 53 held by another program: reported not ready, nothing
+#       installed; (p2) listeners that cannot be read: the same;
+#   (c) resolver_check.yml: running on loopback and answering: ready;
+#       (c2) answering NXDOMAIN: not ready, the run goes on; (c3) not
+#       running: not ready, no probe; (c4) unbound beyond loopback: stopped,
+#       and the play stops;
+#   (a) resolver_absent.yml: stopped, disabled, masked; (a2) again: nothing
+#       changes; (a3) no role config: left alone;
+#   against tests/mock_fcp.py:
+#   (m) the applied report carries nodeResolver {ready, port} as a JSON bool
+#       and number, none when the run did not handle it, and the mock
+#       refuses a malformed one;
+#   (s) the structure: defaults, the order in resolver.yml and main.yml, the
+#       wipe.
+#
+# Run: ansible-playbook tests/test_resolver.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _dir: "{{ playbook_dir }}/.resolver"
+    _state_file: "{{ playbook_dir }}/.resolver/host.json"
+    _fcp_become: false
+    node_name: "quiet-falcon-nest"
+    freesocks_node_resolver_conf: "{{ playbook_dir }}/.resolver/freesocks.conf"
+    freesocks_node_resolver_probe_tries: 2
+    freesocks_node_resolver_probe_delay: 0
+    _dns_answer_port: 18553
+    _dns_nx_port: 18554
+    _lo4: 'udp UNCONN 0 0 127.0.0.1:53 0.0.0.0:* users:(("unbound",pid=7,fd=3))'
+    _lo6: 'tcp LISTEN 0 256 [::1]:53 [::]:* users:(("unbound",pid=7,fd=6))'
+    _stubs:
+      - 'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=283,fd=14))'
+      - 'udp UNCONN 0 0 127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=283,fd=16))'
+    _running:
+      unit: true
+      enabled: enabled
+      active: true
+      listeners: []
+      others: []
+      ss_fails: false
+      v6_route: true
+      calls: []
+    _changing: ['stop', 'start', 'disable', 'mask', 'enable', 'unmask', 'restart']
+  environment:
+    PATH: "{{ playbook_dir }}/.resolver/bin:{{ lookup('env', 'PATH') }}"
+    FAKE_RESOLVER_STATE: "{{ playbook_dir }}/.resolver/host.json"
+  tasks:
+    - block:
+        - name: Prepare the fake host
+          file:
+            path: "{{ _dir }}/bin"
+            state: directory
+
+        - name: Put the fake tools on the PATH
+          file:
+            src: "{{ playbook_dir }}/fake_resolver.py"
+            dest: "{{ _dir }}/bin/{{ item }}"
+            state: link
+          loop: [systemctl, ss, ip]
+
+        - name: Start the fake DNS servers
+          command: "python3 {{ playbook_dir }}/fake_dns_server.py {{ item.port }} {{ item.mode }}"
+          async: 600
+          poll: 0
+          loop:
+            - { port: "{{ _dns_answer_port }}", mode: answer }
+            - { port: "{{ _dns_nx_port }}", mode: nxdomain }
+
+        # (r)
+        - name: (r) render with 8 vCPUs and IPv6
+          set_fact:
+            _r_conf: "{{ lookup('template', playbook_dir ~ '/../templates/unbound/freesocks.conf.j2') }}"
+          vars:
+            ansible_processor_vcpus: 8
+            _resolver_ipv6: true
+            freesocks_node_resolver_msg_cache: 64m
+            freesocks_node_resolver_rrset_cache: 128m
+            freesocks_node_resolver_max_threads: 4
+            freesocks_node_resolver_private_addresses: ['10.0.0.0/8', '127.0.0.0/8', 'fc00::/7']
+        - name: (r) render with 1 vCPU and no IPv6
+          set_fact:
+            _r_conf1: "{{ lookup('template', playbook_dir ~ '/../templates/unbound/freesocks.conf.j2') }}"
+          vars:
+            ansible_processor_vcpus: 1
+            _resolver_ipv6: false
+            freesocks_node_resolver_msg_cache: 64m
+            freesocks_node_resolver_rrset_cache: 128m
+            freesocks_node_resolver_max_threads: 4
+            freesocks_node_resolver_private_addresses: []
+        - name: (r) loopback only, no log, private addresses, threads
+          assert:
+            that:
+              - "(_r_conf | regex_findall('(?m)^\\s*interface:\\s*(\\S+)')) == ['127.0.0.1', '::1']"
+              - "(_r_conf | regex_findall('(?m)^\\s*access-control:\\s*(.+)$')) == ['127.0.0.0/8 allow', '::1/128 allow']"
+              - "'log-queries: no' in _r_conf"
+              - "'log-replies: no' in _r_conf"
+              - "'verbosity: 0' in _r_conf"
+              - "(_r_conf | regex_findall('(?m)^\\s*private-address:\\s*(\\S+)')) == ['10.0.0.0/8', '127.0.0.0/8', 'fc00::/7']"
+              - "'num-threads: 4' in _r_conf"
+              - "'do-ip6: yes' in _r_conf"
+              - "'num-threads: 1' in _r_conf1"
+              - "'do-ip6: no' in _r_conf1"
+              - "'private-address' not in _r_conf1"
+            success_msg: "loopback only, no query log, private addresses dropped, threads capped, IPv6 by route."
+
+        # (p)
+        - name: (p) another program holds port 53 on every address
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _running | combine({'unit': false, 'active': false, 'others': _stubs + ['udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"slipstream-serve\",pid=5,fd=3))']}) | to_nice_json }}"
+        - name: (p) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/resolver.yml
+        - name: (p) read the host
+          slurp:
+            src: "{{ _state_file }}"
+          register: _host
+        - name: (p) not ready, nothing installed or started
+          assert:
+            that:
+              - "_resolver_report == {'ready': false, 'port': 53}"
+              - "(_host.content | b64decode | from_json).calls == [['ss', '-Hlntup']]"
+            success_msg: "a taken port 53: not ready, nothing set up."
+
+        - name: (p2) ss cannot read the listeners
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _running | combine({'unit': false, 'active': false, 'ss_fails': true}) | to_nice_json }}"
+        - name: (p2) run
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/resolver.yml
+        - name: (p2) read the host
+          slurp:
+            src: "{{ _state_file }}"
+          register: _host
+        - name: (p2) not ready, nothing installed
+          assert:
+            that:
+              - "_resolver_report == {'ready': false, 'port': 53}"
+              - "(_host.content | b64decode | from_json).calls == [['ss', '-Hlntup']]"
+            success_msg: "unreadable listeners: not ready, nothing set up."
+
+        # (f): after (p), whose include loads the role's filters
+        - name: (f) the filters
+          set_fact:
+            _f_lines: "{{ _stubs + [_lo4, _lo6,
+                'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"dnsmasq\",pid=9,fd=4))',
+                'tcp LISTEN 0 5 203.0.113.5:8953 0.0.0.0:* users:((\"unbound\",pid=7,fd=8))',
+                'udp UNCONN 0 0 *:5353 *:*',
+                'udp UNCONN 0 0 [::]:53 [::]:*'] }}"
+        - name: (f) holders, stray, loopback
+          assert:
+            that:
+              - "(_f_lines | resolver_port_holders) == ['dnsmasq 0.0.0.0', 'unknown ::']"
+              - "(_stubs + [_lo4, _lo6]) | resolver_port_holders == []"
+              - "(_f_lines | resolver_stray_listeners) == ['203.0.113.5']"
+              - "(_f_lines | resolver_loopback_listeners) == ['127.0.0.1', '::1']"
+              - "([] | resolver_port_holders) == []"
+            success_msg: "another program on 53 holds it, the stubs do not; unbound beyond loopback is stray."
+
+        # (c)
+        - name: (c) running on loopback
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _running | combine({'listeners': [_lo4, _lo6], 'others': _stubs}) | to_nice_json }}"
+        - name: (c) check
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/resolver_check.yml
+          vars:
+            _resolver_probe_port: "{{ _dns_answer_port }}"
+        - name: (c) ready
+          assert:
+            that:
+              - "_resolver_report == {'ready': true, 'port': 53}"
+              - _resolver_report.ready is sameas true
+              - _resolver_probe.rc == 0
+            success_msg: "running, loopback only, answering: ready."
+
+        - name: (c2) answering NXDOMAIN
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/resolver_check.yml
+          vars:
+            _resolver_probe_port: "{{ _dns_nx_port }}"
+        - name: (c2) not ready, the run went on
+          assert:
+            that:
+              - "_resolver_report == {'ready': false, 'port': 53}"
+              - "'rcode 3' in _resolver_probe.stdout"
+            success_msg: "an answer without a record: not ready."
+
+        - name: (c3) not running
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _running | combine({'active': false, 'listeners': [_lo4, _lo6]}) | to_nice_json }}"
+        - name: (c3) check
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/resolver_check.yml
+          vars:
+            _resolver_probe_port: "{{ _dns_answer_port }}"
+        - name: (c3) not ready, not asked
+          assert:
+            that:
+              - "_resolver_report == {'ready': false, 'port': 53}"
+              - _resolver_probe is skipped
+            success_msg: "not running: not ready, no probe."
+
+        - name: (c4) unbound beyond loopback
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _running | combine({'listeners': [_lo4, 'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:((\"unbound\",pid=7,fd=9))']}) | to_nice_json }}"
+        - name: (c4) check
+          block:
+            - name: (c4) run
+              include_role:
+                name: ansible-role-freesocks
+                tasks_from: setup/resolver_check.yml
+              vars:
+                _resolver_probe_port: "{{ _dns_answer_port }}"
+            - name: (c4) should not get here
+              set_fact:
+                _c4_passed: true
+          rescue:
+            - name: (c4) the play stopped
+              set_fact:
+                _c4_failed: "{{ ansible_failed_result.msg | default('') }}"
+        - name: (c4) read the host
+          slurp:
+            src: "{{ _state_file }}"
+          register: _host
+        - name: (c4) stopped, and the play stopped
+          assert:
+            that:
+              - _c4_passed is not defined
+              - "'0.0.0.0' in _c4_failed"
+              - "['systemctl', 'stop', 'unbound'] in (_host.content | b64decode | from_json).calls"
+              - not (_host.content | b64decode | from_json).active
+            success_msg: "unbound beyond loopback is stopped, and the play stops."
+
+        # (a)
+        - name: (a) the role's config is there
+          copy:
+            dest: "{{ freesocks_node_resolver_conf }}"
+            content: "server:\n"
+        - name: (a) running
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _running | combine({'listeners': [_lo4]}) | to_nice_json }}"
+        - name: (a) take down
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/resolver_absent.yml
+        - name: (a) read the host
+          slurp:
+            src: "{{ _state_file }}"
+          register: _host
+        - name: (a) stopped, disabled, masked; reported not ready
+          assert:
+            that:
+              - "_resolver_report == {'ready': false, 'port': 53}"
+              - _h.enabled == 'masked'
+              - not _h.active
+              - "['systemctl', 'stop', 'unbound'] in _h.calls"
+              - "['systemctl', 'disable', 'unbound'] in _h.calls"
+              - "['systemctl', 'mask', 'unbound'] in _h.calls"
+            success_msg: "switched off: stopped, disabled, masked."
+          vars:
+            _h: "{{ _host.content | b64decode | from_json }}"
+
+        - name: (a2) clear the calls
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ (_host.content | b64decode | from_json) | combine({'calls': []}) | to_nice_json }}"
+        - name: (a2) again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/resolver_absent.yml
+        - name: (a2) read the host
+          slurp:
+            src: "{{ _state_file }}"
+          register: _host
+        - name: (a2) nothing changes
+          assert:
+            that:
+              - "(_host.content | b64decode | from_json).calls | map('join', ' ') | select('search', ' (' ~ (_changing | join('|')) ~ ') ') | list == []"
+            success_msg: "taken down again: no changing call."
+
+        - name: (a3) no role config
+          file:
+            path: "{{ freesocks_node_resolver_conf }}"
+            state: absent
+        - name: (a3) an unbound running for something else
+          copy:
+            dest: "{{ _state_file }}"
+            content: "{{ _running | combine({'listeners': [_lo4]}) | to_nice_json }}"
+        - name: (a3) take down
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/resolver_absent.yml
+        - name: (a3) read the host
+          slurp:
+            src: "{{ _state_file }}"
+          register: _host
+        - name: (a3) left alone
+          assert:
+            that:
+              - "(_host.content | b64decode | from_json).calls == []"
+              - (_host.content | b64decode | from_json).active
+            success_msg: "an unbound that is not the role's is left alone."
+
+        # (s)
+        - name: (s) read the task files
+          set_fact:
+            _s_setup: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/resolver.yml') }}"
+            _s_main: "{{ lookup('file', playbook_dir ~ '/../tasks/main.yml') }}"
+            _s_wipe: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/wipe.yml') }}"
+            _s_applied: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/applied.yml') }}"
+            _s_defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
+        - name: (s) the order and the pieces
+          assert:
+            that:
+              - _s_defaults.freesocks_node_resolver == 'on'
+              - _s_defaults.freesocks_node_resolver_conf == '/etc/unbound/unbound.conf.d/freesocks.conf'
+              - "'127.0.0.0/8' in _s_defaults.freesocks_node_resolver_private_addresses"
+              # the port is read before anything is installed
+              - "_s_setup.find('command: ss -Hlntup') < _s_setup.find('name: dns-root-data')"
+              # the anchor and the config before the package's first start
+              - "_s_setup.find('name: dns-root-data') < _s_setup.find('name: Install unbound')"
+              - "_s_setup.find('src: unbound/freesocks.conf.j2') < _s_setup.find('name: Install unbound')"
+              # unbound-resolvconf masked before the package can start unbound
+              - "_s_setup.find('systemctl mask unbound-resolvconf.service') > 0"
+              - "_s_setup.find('systemctl mask unbound-resolvconf.service') < _s_setup.find('name: Install unbound')"
+              - "_s_setup.find('command: systemctl stop unbound-resolvconf') < _s_setup.find('systemctl mask unbound-resolvconf.service')"
+              # starting is tracked apart from enabling, so a changed config restarts
+              - "_s_setup.find('name: Enable unbound') < _s_setup.find('name: Start unbound')"
+              - "_s_setup.find('setup/resolver_check.yml') > _s_setup.find('name: Start unbound')"
+              # after the node starts, before the report
+              - "_s_main.find('setup/resolver.yml') > _s_main.find('include_tasks: setup/remnawave.yml')"
+              - _s_main.find('setup/resolver.yml') < _s_main.find('providers/fcp/applied.yml')
+              - _s_main.find('setup/resolver_absent.yml') > 0
+              - "'nodeResolver' in _s_applied"
+              - _s_wipe.find('freesocks_node_resolver_conf') > 0
+              - "_s_wipe.find('name: unbound') > 0"
+            success_msg: "port read first, config before the package, after the node and before the report, wiped."
+      always:
+        - name: Stop the fake DNS servers
+          shell: "pkill -f '[f]ake_dns_server.py 1855' || true"
+        - name: Remove the fake host
+          file:
+            path: "{{ _dir }}"
+            state: absent
+
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _port: 8837
+    _mock: "http://127.0.0.1:8837"
+    fcp_api_url: "http://127.0.0.1:8837"
+    fcp_api_token: "fsv1_test_token_for_the_mock"
+    fcp_remnawave_panel_slug: "panel-a"
+    fcp_role_contract_version: 2
+    fcp_registration_retries: 3
+    fcp_registration_delay: 0
+    fcp_wait_machine_ready: false
+    fcp_firewall_backend: none
+    fcp_firewall_assume_open: true
+    node_mode: freedom-reality
+    node_name: "amber-otter-cove"
+    node_machine_name: ""
+    node_label: ""
+    node_origin_hostname: ""
+    remnawave_node_install_dir: "{{ playbook_dir }}/.resolver-report"
+    _fcp_become: false
+    remnawave_node_address_effective: "100.100.64.8"
+    _public_v4: "203.0.113.11"
+    _public_v6: ""
+  tasks:
+    - name: Start the mock FCP
+      command: python3 {{ playbook_dir }}/mock_fcp.py {{ _port }}
+      async: 600
+      poll: 0
+
+    - name: Wait for the mock
+      uri:
+        url: "{{ _mock }}/__state"
+        status_code: 200
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+
+    - block:
+        - name: Create the install dir for the persisted revision
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: directory
+
+        # (m): set_fact facts outlive plays, so the first play's report is cleared
+        - name: (m) no resolver handled yet
+          set_fact:
+            _resolver_report: ~
+        - name: (m) enroll and bootstrap
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/register_node.yml
+        - name: (m) report before the resolver was handled
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (m) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (m) none reported
+          assert:
+            that:
+              - _state.json.applied_reports[-1].nodeResolver is none
+            success_msg: "no resolver handled, none reported."
+
+        - name: (m) the resolver came up (setup/resolver_check.yml's fact)
+          set_fact:
+            _resolver_report: { ready: true, port: 53 }
+        - name: (m) report
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (m) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (m) reported with JSON types
+          assert:
+            that:
+              - "_state.json.applied_reports[-1].nodeResolver == {'ready': true, 'port': 53}"
+              - _state.json.applied_reports[-1].nodeResolver.ready is sameas true
+            success_msg: "nodeResolver {ready: true, port: 53} reported."
+
+        - name: (m) not ready
+          set_fact:
+            _resolver_report: { ready: false, port: 53 }
+        - name: (m) report not ready
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/applied.yml
+        - name: (m) read the mock
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+        - name: (m) ready false
+          assert:
+            that:
+              - "_state.json.applied_reports[-1].nodeResolver == {'ready': false, 'port': 53}"
+            success_msg: "not ready is reported."
+
+        - name: (m) a malformed nodeResolver
+          uri:
+            url: "{{ _mock }}/api/v1/admin/servers/panel-a/nodes/by-name/amber-otter-cove/applied"
+            method: POST
+            headers: { Authorization: "Bearer {{ fcp_api_token }}" }
+            body_format: json
+            body: { appliedRevision: 1, nodeStarted: true, nodeResolver: { ready: "yes", port: 53 } }
+            status_code: [400]
+            return_content: yes
+          register: _bad
+        - name: (m) refused
+          assert:
+            that:
+              - _bad.json.error.code == 'validation'
+            success_msg: "a malformed nodeResolver is refused."
+      always:
+        - name: Stop the mock
+          shell: "pkill -f '[m]ock_fcp.py {{ _port }}' || true"
+        - name: Remove the install dir
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: absent
