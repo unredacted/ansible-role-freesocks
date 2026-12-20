@@ -25,6 +25,19 @@ ansible-core the role runs on (Debian 12 ships 2.14, Debian 13 2.19).
       The persisted mapping from slurp's base64 content, or {} when it is
       missing or not one the role wrote (never an error: a damaged file is the
       same as none).
+  fcp_token_renew_outcome(result)
+      What FCP's answer to the token renewal (POST .../by-name/{name}/token,
+      tasks/providers/fcp/token_renew.yml) means, from the uri result:
+        {action: 'take', token: 'fsv1_...'}  a new token: keep it, then use it
+        {action: 'keep'}                     young enough: nothing to do
+        {action: 'note', message: '...'}     not renewed, nothing wrong (an
+                                             FCP without renewal, a node it
+                                             does not know yet)
+        {action: 'warn', message: '...'}     not renewed: go on with this one
+        {action: 'stop', message: '...'}     the token no longer works (401)
+  fcp_enroll_state_renewed(persisted, token)
+      The persisted mapping with its token replaced (the code's fingerprint
+      kept), or {} when there is no complete state to rewrite.
 """
 
 import base64
@@ -209,6 +222,65 @@ def fcp_enroll_state_parse(b64):
     }
 
 
+_NEW_CODE = (
+    "make a new install code for this node in FCP (Admin -> Servers, the backend, "
+    "Add a node, the same name) and run the installer again"
+)
+
+
+def fcp_token_renew_outcome(result):
+    if not isinstance(result, Mapping):
+        result = {}
+    try:
+        status = int(result.get("status", -1))
+    except (TypeError, ValueError):
+        status = -1
+    err = _error(result)
+    code = err.get("code") if isinstance(err.get("code"), str) else ""
+    body = result.get("json")
+    if status == 200 and isinstance(body, Mapping):
+        if body.get("renewed") is True:
+            token = body.get("token")
+            if isinstance(token, str) and token.startswith("fsv1_") and len(token) > 5:
+                return {"action": "take", "token": token}
+            return {"action": "warn", "message": "FCP renewed this node's token but its answer carries no usable token: going on with the current one."}
+        if body.get("renewed") is False:
+            return {"action": "keep"}
+    if status == 401:
+        return {
+            "action": "stop",
+            "message": "FCP no longer accepts this node's token (it expired or was revoked): %s." % _NEW_CODE,
+        }
+    if status == 404:
+        return {
+            "action": "note",
+            "message": "FCP did not renew this node's token (an FCP without renewal, or a node it does not know yet): going on with it.",
+        }
+    if status == 409 and code == "servers.token_replaced":
+        return {
+            "action": "warn",
+            "message": "FCP says a newer token replaced the one this machine keeps, and it stops within a day: %s." % _NEW_CODE,
+        }
+    if status <= 0:
+        what = "could not be reached"
+    else:
+        what = "answered HTTP %d%s" % (status, (" (%s)" % code) if code else "")
+    return {
+        "action": "warn",
+        "message": "FCP %s when asked to renew this node's token: going on with the current one; the next run tries again." % what,
+    }
+
+
+def fcp_enroll_state_renewed(persisted, token):
+    pv = _persisted_vars(persisted)
+    if pv is None or not isinstance(token, str) or not token.startswith("fsv1_"):
+        return {}
+    given = dict(pv)
+    given["fcp_api_token"] = token
+    code_sha = persisted.get("codeSha256") if isinstance(persisted.get("codeSha256"), str) else ""
+    return fcp_enroll_state(given, code_sha)
+
+
 class FilterModule(object):
     def filters(self):
         return {
@@ -217,4 +289,6 @@ class FilterModule(object):
             "fcp_enroll_outcome": fcp_enroll_outcome,
             "fcp_enroll_state": fcp_enroll_state,
             "fcp_enroll_state_parse": fcp_enroll_state_parse,
+            "fcp_token_renew_outcome": fcp_token_renew_outcome,
+            "fcp_enroll_state_renewed": fcp_enroll_state_renewed,
         }

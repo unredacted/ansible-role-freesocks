@@ -10,6 +10,9 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
   POST   /api/v1/admin/servers/{slug}/nodes/by-name/{name}/bootstrap  machine config + secret
   POST   /api/v1/admin/servers/{slug}/nodes/by-name/{name}/applied    applied report (+ firewall)
   POST   /api/v1/admin/servers/{slug}/nodes/by-name/{name}/wiped      the wipe ack
+  POST   /api/v1/admin/servers/{slug}/nodes/by-name/{name}/token      the node's token
+                                                                       renewing itself
+                                                                       (/__renew decides)
   DELETE /api/v1/admin/servers/{slug}/nodes/by-name/{name}            retirement request
   GET    /api/v1/admin/status                                          the status gate
   POST   /api/v1/node-enroll/exchange {code}                           the one-line
@@ -17,6 +20,11 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
                                                                        for a token (public)
   GET    /__state                                                      test hook
   POST   /__mint {token, scopes, boundary?}                            test hook
+  POST   /__renew {mode, status?, code?}                               test hook: what the
+                                                                       token renewal answers:
+                                                                       young (default), renew
+                                                                       (a new token, bounded
+                                                                       as the old) or status
   POST   /__scenario {name: ...}                                       test hook: what
                                                                        the next calls answer
   POST   /__port_change {slug, name, port, protocol?}                  test hook: stage a
@@ -146,7 +154,7 @@ BY_NAME_UNBOUNDED = {
     "WRITE": {"admin:servers:write"},
 }
 BY_NAME = re.compile(
-    r"^/api/v1/admin/servers/(?P<slug>[^/]+)/nodes/by-name/(?P<name>[^/]+)(?:/(?P<verb>bootstrap|applied|wiped))?$"
+    r"^/api/v1/admin/servers/(?P<slug>[^/]+)/nodes/by-name/(?P<name>[^/]+)(?:/(?P<verb>bootstrap|applied|wiped|token))?$"
 )
 NODE_NAME = re.compile(r"^[A-Za-z0-9 ._-]{3,30}$")
 SECRET = "mock-panel-node-secret"
@@ -165,6 +173,9 @@ STATE = {
     "put_bodies": [],  # [{name, machineName}] (what each enrollment PUT carried)
     "enroll_codes": {},  # normalized code -> {state, vars, contractVersion}
     "enroll_exchanges": 0,
+    "renew": {"mode": "young"},  # what POST .../token answers (/__renew)
+    "renewals": [],  # [{from, to}]
+    "last_token": None,  # the bearer of the last by-name request
 }
 
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -381,7 +392,8 @@ class Handler(BaseHTTPRequestHandler):
         kind = "GET" if self.command == "GET" else "WRITE"
         if not self._auth(BY_NAME_ACCEPTS[kind]):
             return False
-        _, reg = self._token()
+        token, reg = self._token()
+        STATE["last_token"] = token
         if set(reg["scopes"]) & BY_NAME_UNBOUNDED[kind]:
             return True
         b = reg.get("boundary") or {"backendSlugs": []}
@@ -484,6 +496,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(400, "validation", "__mint needs {token, scopes}")
                 return True
             STATE["tokens"][token] = {"scopes": scopes, "boundary": body.get("boundary")}
+            self._send(200, {"ok": True})
+            return True
+        if self.path == "/__renew":
+            body = self._body()
+            STATE["renew"] = {"mode": body.get("mode") or "young", "status": body.get("status"), "code": body.get("code")}
             self._send(200, {"ok": True})
             return True
         if self.path == "/__enroll_code":
@@ -662,6 +679,17 @@ class Handler(BaseHTTPRequestHandler):
         i, key = _find(slug, name)
         if not i:
             return self._error(404, "not_found", "Not found")
+        if verb == "token":
+            r = STATE["renew"]
+            if r["mode"] == "status":
+                return self._error(int(r.get("status") or 500), r.get("code") or "server.error", "refused")
+            if r["mode"] == "young":
+                return self._send(200, {"renewed": False, "expiresAt": "2027-01-01T00:00:00.000Z"})
+            old, reg = self._token()
+            new = "fsv1_renewed_%d" % (len(STATE["renewals"]) + 1)
+            STATE["tokens"][new] = dict(reg)
+            STATE["renewals"].append({"from": old, "to": new})
+            return self._send(200, {"renewed": True, "token": new, "expiresAt": "2028-01-01T00:00:00.000Z"})
         if verb in ("bootstrap", "applied"):
             refused = _takeover_refusal(i)
             if refused:

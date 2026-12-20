@@ -121,6 +121,16 @@
   include_tasks: providers/fcp/enroll.yml
   when: fcp_enroll_code | default('') | length > 0
 
+# A token the installer kept on this machine renews itself before any other
+# call (providers/fcp/token_renew.yml): it expires a year after it was minted,
+# and each run renews one older than 30 days. A token given in the inventory
+# (the vault) is never renewed: the role cannot rewrite a vault.
+- name: Renew this node's token
+  include_tasks: providers/fcp/token_renew.yml
+  when:
+    - _fcp_enroll_kept | default(false) | bool
+    - operation_mode in ['deploy', 'update']
+
 # --- takeover: a node the role did not set up ------------------------------------
 # A first deploy on a machine that already runs a Remnawave node (an ADOPTED
 # node: a v1-era deploy or one made by hand) takes it over under its FCP name

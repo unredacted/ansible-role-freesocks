@@ -1,0 +1,370 @@
+---
+# tests/test_token_renew.yml
+#
+# Offline test of the node's token renewing itself
+# (tasks/providers/fcp/token_renew.yml, filter_plugins/fcp_enroll.py
+# fcp_token_renew_outcome) against tests/mock_fcp.py's
+# POST /api/v1/admin/servers/{slug}/nodes/by-name/{name}/token, on a machine the
+# one-line installer enrolled (the token kept in the state file):
+#   (a) a node FCP does not know yet (404) is noted and the run goes on with
+#       the kept token; the file is left alone;
+#   (b) a young token (renewed: false) changes nothing;
+#   (c) a renewal writes the new token to the state file (0600, the code's
+#       fingerprint and every other var kept) and the run goes on with it:
+#       the next call carries the new token;
+#   (d) 409 replaced, a 500 and an unreachable FCP warn and go on with the
+#       current token; the file is left alone;
+#   (e) 401 stops with one sentence that names a new install code;
+#   (f) a state file the role cannot read at renewal time is not rewritten and
+#       the run goes on with the current token (which FCP keeps working);
+#   (g) STRUCTURAL: tasks/main.yml renews only a kept token, in deploy and
+#       update, right after the enrollment and before any other FCP call; the
+#       token is written before it is used;
+#   (h) the output of a real renewal (-vvv) holds neither token.
+#
+# Run: ansible-playbook tests/test_token_renew.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _port: 8838
+    _mock: "http://127.0.0.1:8838"
+    _dir: "{{ playbook_dir }}/.token-renew"
+    fcp_api_url: "http://127.0.0.1:8838"
+    operation_mode: deploy
+    _fcp_become: false
+    fcp_enroll_state_dir: "{{ playbook_dir }}/.token-renew/state"
+    fcp_enroll_state_file: "{{ playbook_dir }}/.token-renew/state/fcp.json"
+    fcp_enroll_state_owner: ""
+  tasks:
+    - name: Start the mock FCP
+      command: python3 {{ playbook_dir }}/mock_fcp.py {{ _port }}
+      async: 600
+      poll: 0
+
+    - name: Wait for the mock
+      uri:
+        url: "{{ _mock }}/__state"
+        status_code: 200
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+
+    - block:
+        - name: Start from a clean scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: absent
+
+        - name: An admin makes an install code
+          uri:
+            url: "{{ _mock }}/__enroll_code"
+            method: POST
+            body_format: json
+            body:
+              code: FSE-R3NW-7K2P
+              token: fsv1_enrolled_renew
+              slug: panel-a
+              mode: privacy-reality
+              name: calm-river-delta
+              acmeEmail: ops@example.org
+
+        - name: The installer's run trades it
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/enroll.yml
+          vars:
+            fcp_enroll_code: FSE-R3NW-7K2P
+
+        - name: Read what the enrollment kept
+          slurp:
+            src: "{{ fcp_enroll_state_file }}"
+          register: _before
+
+        - name: A later run, no code and no token
+          set_fact:
+            fcp_api_token: ""
+            node_name: ""
+            fcp_remnawave_panel_slug: "remnawave-primary"
+            remnawave_caddy_email: ""
+          no_log: true
+
+        - name: Read the kept token
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/enroll_state.yml
+
+        - name: The kept token is the run's
+          assert:
+            that:
+              - _fcp_enroll_kept | bool
+              - fcp_api_token == 'fsv1_enrolled_renew'
+              - node_name == 'calm-river-delta'
+
+        # (a) ------------------------------------------------------------------
+        - name: (a) renew for a node FCP does not know yet
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/token_renew.yml
+
+        - name: (a) read the file again
+          slurp:
+            src: "{{ fcp_enroll_state_file }}"
+          register: _after
+
+        - name: (a) noted, nothing changed
+          assert:
+            that:
+              - _fcp_renew_action == 'note'
+              - fcp_api_token == 'fsv1_enrolled_renew'
+              - _after.content == _before.content
+            success_msg: "(a) a node FCP does not know yet keeps its token."
+
+        - name: The node enrolls (the PUT a run makes)
+          uri:
+            url: "{{ _mock }}/api/v1/admin/servers/panel-a/nodes/by-name/calm-river-delta"
+            method: PUT
+            headers:
+              Authorization: "Bearer fsv1_enrolled_renew"
+            body_format: json
+            body:
+              roleContractVersion: 2
+              mode: privacy-reality
+              observed:
+                management:
+                  address: 192.0.2.10
+                  port: 2222
+                publicIps:
+                  v4: 203.0.113.10
+                capabilities:
+                  caddy: false
+                  ipv6: false
+
+        # (b) ------------------------------------------------------------------
+        - name: (b) renew a young token
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/token_renew.yml
+
+        - name: (b) read the file again
+          slurp:
+            src: "{{ fcp_enroll_state_file }}"
+          register: _after
+
+        - name: (b) nothing changed
+          assert:
+            that:
+              - _fcp_renew_action == 'keep'
+              - fcp_api_token == 'fsv1_enrolled_renew'
+              - _after.content == _before.content
+            success_msg: "(b) a young token is left alone."
+
+        # (c) ------------------------------------------------------------------
+        - name: (c) FCP renews the next one
+          uri:
+            url: "{{ _mock }}/__renew"
+            method: POST
+            body_format: json
+            body: {mode: renew}
+
+        - name: (c) renew an old token
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/token_renew.yml
+
+        - name: (c) read the file and its mode
+          stat:
+            path: "{{ fcp_enroll_state_file }}"
+          register: _stat
+
+        - name: (c) read the file again
+          slurp:
+            src: "{{ fcp_enroll_state_file }}"
+          register: _after
+
+        - name: (c) the run's next call
+          uri:
+            url: "{{ _mock }}/api/v1/admin/servers/panel-a/nodes/by-name/calm-river-delta"
+            headers:
+              Authorization: "Bearer {{ fcp_api_token }}"
+
+        - name: (c) what the mock saw
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _state
+
+        - name: (c) the new token is kept, then used
+          vars:
+            _was: "{{ _before.content | b64decode | from_json }}"
+            _now: "{{ _after.content | b64decode | from_json }}"
+          assert:
+            that:
+              - _fcp_renew_action == 'take'
+              - fcp_api_token == 'fsv1_renewed_1'
+              - _now.vars.fcp_api_token == 'fsv1_renewed_1'
+              - _now.codeSha256 == _was.codeSha256
+              - _now.codeSha256 | length == 64
+              - (_now.vars | dict2items | rejectattr('key', 'equalto', 'fcp_api_token') | list)
+                == (_was.vars | dict2items | rejectattr('key', 'equalto', 'fcp_api_token') | list)
+              - _now.vars.remnawave_caddy_email == 'ops@example.org'
+              - _stat.stat.mode == '0600'
+              - (_state.json.renewals | map(attribute='from') | list) == ['fsv1_enrolled_renew']
+              - (_state.json.renewals | map(attribute='to') | list) == ['fsv1_renewed_1']
+              - _state.json.last_token == 'fsv1_renewed_1'
+            success_msg: "(c) the renewed token is written 0600 with the rest of the state, then used."
+
+        - name: (c) the file the next run reads
+          set_fact:
+            _before: "{{ _after }}"
+
+        # (d) ------------------------------------------------------------------
+        - name: (d) refusals that are not the token's end
+          include_tasks: token_renew_case.yml
+          loop:
+            - mode: status
+              status: 409
+              code: servers.token_replaced
+              want: "a newer token replaced"
+            - mode: status
+              status: 500
+              code: server.error
+              want: "answered HTTP 500"
+            - mode: unreachable
+              want: "could not be reached"
+          loop_control:
+            loop_var: _case
+
+        # (e) ------------------------------------------------------------------
+        - name: (e) FCP no longer accepts the token
+          uri:
+            url: "{{ _mock }}/__renew"
+            method: POST
+            body_format: json
+            body:
+              mode: status
+              status: 401
+              code: auth.unauthenticated
+
+        - name: (e) renew a token FCP refuses
+          block:
+            - name: (e) renew
+              include_role:
+                name: ansible-role-freesocks
+                tasks_from: providers/fcp/token_renew.yml
+            - name: (e) the run must not reach here
+              set_fact:
+                _e_went_on: true
+          rescue:
+            - name: (e) keep the sentence
+              set_fact:
+                _e_msg: "{{ ansible_failed_result.msg }}"
+
+        - name: (e) stopped with one sentence that says what to do
+          assert:
+            that:
+              - not (_e_went_on | default(false))
+              - _e_msg is search('expired or was revoked')
+              - _e_msg is search('new install code')
+              - _e_msg is not search('fsv1_')
+            success_msg: "(e) a token FCP refuses stops the run with what to do."
+
+        # (f) ------------------------------------------------------------------
+        - name: (f) FCP renews again
+          uri:
+            url: "{{ _mock }}/__renew"
+            method: POST
+            body_format: json
+            body: {mode: renew}
+
+        - name: (f) the state file is damaged
+          copy:
+            content: "not json"
+            dest: "{{ fcp_enroll_state_file }}"
+            mode: '0600'
+
+        - name: (f) renew
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/token_renew.yml
+
+        - name: (f) read the file again
+          slurp:
+            src: "{{ fcp_enroll_state_file }}"
+          register: _after
+
+        - name: (f) not rewritten, the current token kept
+          assert:
+            that:
+              - fcp_api_token == 'fsv1_renewed_1'
+              - (_after.content | b64decode) == 'not json'
+            success_msg: "(f) a state file the role cannot read is not rewritten; the run keeps its token."
+
+        # (g) ------------------------------------------------------------------
+        - name: (g) read the role's task files
+          set_fact:
+            _main: "{{ lookup('file', playbook_dir ~ '/../tasks/main.yml') }}"
+            _renew: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/token_renew.yml') }}"
+            _renew_tasks: "{{ lookup('file', playbook_dir ~ '/../tasks/main.yml') | from_yaml
+              | selectattr('include_tasks', 'defined')
+              | selectattr('include_tasks', 'equalto', 'providers/fcp/token_renew.yml') | list }}"
+
+        - name: (g) renewed only for a kept token, in deploy and update, before any other FCP call
+          assert:
+            that:
+              - _renew_tasks | length == 1
+              - "'_fcp_enroll_kept | default(false) | bool' in _renew_tasks[0].when"
+              - "\"operation_mode in ['deploy', 'update']\" in _renew_tasks[0].when"
+              - "_main.find('include_tasks: providers/fcp/enroll.yml') < _main.find('include_tasks: providers/fcp/token_renew.yml')"
+              - "_main.find('include_tasks: providers/fcp/token_renew.yml') < _main.find('include_tasks: takeover/inspect.yml')"
+              - "_main.find('include_tasks: providers/fcp/token_renew.yml') < _main.find('include_tasks: providers/fcp/wipe.yml')"
+              - "_main.find('include_tasks: providers/fcp/token_renew.yml') < _main.find('include_tasks: providers/fcp/register_node.yml')"
+              - "_main.find('meta: end_host') < _main.find('include_tasks: providers/fcp/token_renew.yml')"
+              - "_renew.find('name: Write the renewed token (0600)') < _renew.find('name: Use the renewed token')"
+              - "_renew.find('register: _fcp_renew_answer') < _renew.find('name: Write the renewed token (0600)')"
+            success_msg: "(g) the renewal runs where it must, and writes before it uses."
+
+        # (h) ------------------------------------------------------------------
+        - name: (h) a fresh state file and a renewing FCP
+          copy:
+            content: "{{ _before.content | b64decode }}"
+            dest: "{{ fcp_enroll_state_file }}"
+            mode: '0600'
+
+        - name: (h) FCP renews
+          uri:
+            url: "{{ _mock }}/__renew"
+            method: POST
+            body_format: json
+            body: {mode: renew}
+
+        - name: (h) a run with -vvv
+          command:
+            argv:
+              - ansible-playbook
+              - -vvv
+              - "{{ playbook_dir }}/token_renew_run.yml"
+              - -e
+              - "fcp_enroll_state_dir={{ fcp_enroll_state_dir }} fcp_enroll_state_file={{ fcp_enroll_state_file }}"
+          register: _run
+          changed_when: false
+          failed_when: false
+
+        - name: (h) the output holds neither token
+          assert:
+            that:
+              - _run.rc == 0
+              - _run.stdout is search('FCP renewed this node')
+              - _run.stdout is search('run reached its end with a renewed token')
+              - (_run.stdout ~ _run.stderr) is not search('fsv1_renewed_')
+              - (_run.stdout ~ _run.stderr) is not search('fsv1_enrolled_')
+            fail_msg: "the run printed a token, or did not run (rc {{ _run.rc }})"
+            success_msg: "(h) -vvv: no token in the output of a renewal."
+      always:
+        - name: Stop the mock
+          shell: "pkill -f '[m]ock_fcp.py {{ _port }}' || true"
+        - name: Remove the scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: absent

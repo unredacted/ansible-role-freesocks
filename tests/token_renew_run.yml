@@ -1,0 +1,30 @@
+---
+# tests/token_renew_run.yml - a playbook of its own that tests/test_token_renew.yml
+# runs with -vvv to read its OUTPUT: a later run on an enrolled machine reads the
+# kept token and renews it, and must print neither token. Not named test_*.
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    operation_mode: deploy
+    _fcp_become: false
+    fcp_enroll_state_owner: ""
+    fcp_api_token: ""
+    fcp_api_url: ""
+    node_name: ""
+    fcp_remnawave_panel_slug: ""
+  tasks:
+    - name: Read the kept token
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: providers/fcp/enroll_state.yml
+
+    - name: Renew it
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: providers/fcp/token_renew.yml
+
+    - name: Say the run reached its end
+      debug:
+        msg: "run reached its end with a renewed token"
+      when: _fcp_renew_action == 'take'

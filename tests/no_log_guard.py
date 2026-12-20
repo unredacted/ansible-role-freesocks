@@ -24,12 +24,14 @@ import sys
 
 import yaml
 
-# The enrollment code, the token, and the facts that carry either.
+# The enrollment code, the token, and the facts that carry either (the
+# renewal's answer and the state file it rewrites included).
 SECRET = re.compile(
     r"(?<![A-Za-z0-9_])("
     r"fcp_enroll_code|fcp_api_token|_fcp_headers|"
     r"_fcp_enroll|_fcp_enroll_exchange|_fcp_enroll_persisted|"
-    r"_fcp_enroll_state_file|_fcp_enroll_code_norm"
+    r"_fcp_enroll_state_file|_fcp_enroll_code_norm|"
+    r"_fcp_renew|_fcp_renew_answer|_fcp_renew_file|_fcp_renew_state"
     r")(?![A-Za-z0-9_])"
 )
 

@@ -1,0 +1,132 @@
+---
+# tasks/providers/fcp/token_renew.yml - the node's own token renews itself (FCP
+# docs/servers.md "The node's token"). Included from tasks/main.yml on a run
+# that took the token the one-line installer kept on this machine
+# (providers/fcp/enroll_state.yml), before any other call to FCP:
+#
+#   POST {fcp}/api/v1/admin/servers/{slug}/nodes/by-name/{name}/token
+#     200  {renewed: false, expiresAt}          younger than 30 days: nothing to do
+#     200  {renewed: true, token, expiresAt}    a successor, a year from now
+#     401  the token expired or was revoked     stop: a new install code is needed
+#     404  an FCP without renewal, or a node it does not know yet: go on
+#     409  servers.token_replaced               warn and go on
+#     anything else (or unreachable)            warn and go on
+#
+# FCP keeps the old token working until the new one is first used, then a day
+# more. So the new token is written to the state file (0600, the code's
+# fingerprint kept) FIRST, and used only once it is written: a run that dies in
+# between goes on with the old token next time, and FCP drops the successor
+# nobody holds at that run's renewal. The decisions live in
+# filter_plugins/fcp_enroll.py (fcp_token_renew_outcome).
+#
+# The token never reaches the output: every task below that holds it carries
+# no_log (tests/no_log_guard.py checks it).
+
+- name: Ask FCP to renew this node's token
+  uri:
+    url: >-
+      {{ fcp_api_url | regex_replace('/+$', '') }}/api/v1/admin/servers/{{
+      fcp_remnawave_panel_slug | urlencode }}/nodes/by-name/{{ node_name | urlencode }}/token
+    method: POST
+    headers:
+      Authorization: "Bearer {{ fcp_api_token }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+    body_format: json
+    body: {}
+    status_code: [200]
+    return_content: yes
+    timeout: 30
+  register: _fcp_renew_answer
+  delegate_to: localhost
+  no_log: true
+  failed_when: false
+
+- name: Read FCP's answer to the renewal
+  set_fact:
+    _fcp_renew: "{{ _fcp_renew_answer | fcp_token_renew_outcome }}"
+    _fcp_renew_answer: {}
+  no_log: true
+
+# The sentence holds no token; the task reads the outcome, so it is no_log too.
+- name: Note what FCP said about the renewal
+  set_fact:
+    _fcp_renew_action: "{{ _fcp_renew.action }}"
+    _fcp_renew_message: "{{ _fcp_renew.message | default('') }}"
+  no_log: true
+
+- name: Stop on a token FCP no longer accepts
+  fail:
+    msg: "{{ _fcp_renew_message }}"
+  when: _fcp_renew_action == 'stop'
+
+- name: Note a token FCP did not renew
+  debug:
+    msg: "{{ _fcp_renew_message }}"
+  when: _fcp_renew_action == 'note'
+
+- name: Warn about a renewal that did not happen
+  debug:
+    msg: "WARNING: {{ _fcp_renew_message }}"
+  when: _fcp_renew_action == 'warn'
+
+- name: Keep the renewed token root-only on this machine
+  when: _fcp_renew_action == 'take'
+  become: "{{ _fcp_become | default(true) }}"
+  block:
+    - name: Read the state file the renewal rewrites
+      slurp:
+        src: "{{ fcp_enroll_state_file }}"
+      register: _fcp_renew_file
+      no_log: true
+
+    - name: Build the state with the renewed token
+      set_fact:
+        _fcp_renew_state: >-
+          {{ _fcp_renew_file.content | fcp_enroll_state_parse
+             | fcp_enroll_state_renewed(_fcp_renew.token) }}
+        _fcp_renew_file: {}
+      no_log: true
+
+    - name: Warn about a state file the role cannot rewrite
+      debug:
+        msg: >-
+          WARNING: the renewed token could not be kept ({{ fcp_enroll_state_file }}
+          is not a state file the role wrote): going on with the current one,
+          which still works.
+      when: _fcp_renew_state.vars is not defined
+
+    - name: Write the renewed token (0600)
+      copy:
+        content: "{{ _fcp_renew_state | to_nice_json }}"
+        dest: "{{ fcp_enroll_state_file }}"
+        mode: '0600'
+        owner: "{{ fcp_enroll_state_owner | default(omit, true) }}"
+        group: "{{ fcp_enroll_state_owner | default(omit, true) }}"
+      when: _fcp_renew_state.vars is defined
+      register: _fcp_renew_written
+      no_log: true
+
+# Only once it is written: from here every call uses the new token, and its
+# first use tells FCP the old one may stop.
+- name: Use the renewed token
+  set_fact:
+    fcp_api_token: "{{ _fcp_renew.token }}"
+  when:
+    - _fcp_renew_action == 'take'
+    - _fcp_renew_written is not skipped
+  no_log: true
+
+- name: Note the renewal
+  debug:
+    msg: "FCP renewed this node's token; the new one is kept on this machine."
+  when:
+    - _fcp_renew_action == 'take'
+    - _fcp_renew_written is not skipped
+
+- name: Drop the renewal's working facts
+  set_fact:
+    _fcp_renew: {}
+    _fcp_renew_state: {}
+    _fcp_renew_written: {}
+  no_log: true
