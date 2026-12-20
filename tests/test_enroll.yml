@@ -14,7 +14,7 @@
 #   (c) the same code again (409 used) goes on with the persisted token and
 #       leaves the file as it was;
 #   (d) a used code the machine never traded stops with one sentence;
-#   (e) every other refusal (404, 410, 429 with the wait, 503, a newer
+#   (e) every other refusal (404, 410, 421 with FCP's words, 429 with the wait, 503, a newer
 #       contract, an unreachable FCP, a malformed code, a mode other than
 #       deploy) stops with one plain sentence that holds no code, and leaves
 #       the persisted file alone; a malformed code is not even sent;
@@ -215,6 +215,10 @@
               code: FSE-ABCD-EFGH
               scenario: enroll_unavailable
               msg: "This FCP cannot check enrollment codes (it is not set up for them yet): ask its admin, or use With Ansible in FCP."
+            - label: (e) the wrong origin (421), with FCP's own words
+              code: FSE-ABCD-EFGH
+              scenario: enroll_wrong_origin
+              msg: "FCP answers enrollment only at its node address, not at the one this command used (FCP says: Use the node address this FCP shows: https://nodes.fcp.example): copy the whole command from FCP again (the code was not used)."
             - label: (e) unreachable
               code: FSE-ABCD-EFGH
               url: "http://127.0.0.1:9"

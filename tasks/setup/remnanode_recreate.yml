@@ -1,0 +1,62 @@
+---
+# tasks/setup/remnanode_recreate.yml - whether the node container is recreated
+# (setup/remnawave.yml). A recreate drops every open session, so it happens
+# only when:
+#   - what docker compose reads from its file changed
+#     (_remnanode_compose_recreate, setup/remnanode_compose.yml): a new image
+#     reference, a new secret, a new setting;
+#   - the container runs another image than the one remnawave_node_image names
+#     now: `update` pulls the reference again (image_pull.yml), and a new image
+#     under the same reference (a tag that moved) is what it brings;
+#   - force_reinstall_remnawave.
+# A repeat deploy or update with nothing new leaves the running container, and
+# its sessions, alone. The image is compared by ID here rather than left to
+# docker compose's own check, which not every Compose release makes.
+#
+# Sets _remnanode_recreate (bool) and _remnanode_recreate_why (words).
+
+- name: Read the node container
+  community.docker.docker_container_info:
+    name: remnanode
+  register: _remnanode_container
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Read the image the node's reference names now
+  community.docker.docker_image_info:
+    name: "{{ remnawave_node_image }}"
+  register: _remnanode_image_now
+  become: "{{ _fcp_become | default(true) }}"
+
+# Its own task: a set_fact cannot read a key it defines.
+- name: Compare the container's image with the reference's
+  set_fact:
+    _remnanode_image_moved: >-
+      {{ (_remnanode_container.exists | default(false) | bool)
+         and (_remnanode_image_now.images | default([]) | length > 0)
+         and ((_remnanode_container.container.Image | default('')) != _remnanode_image_now.images[0].Id) }}
+
+- name: Decide whether the node container is recreated
+  set_fact:
+    _remnanode_recreate: >-
+      {{ (_remnanode_compose_recreate | default(false) | bool)
+         or (force_reinstall_remnawave | default(false) | bool)
+         or (_remnanode_image_moved | bool) }}
+    _remnanode_recreate_why: >-
+      {{ 'force_reinstall_remnawave is set'
+           if (force_reinstall_remnawave | default(false) | bool)
+         else 'its compose settings changed'
+           if (_remnanode_compose_recreate | default(false) | bool)
+         else ('it runs another image than ' ~ remnawave_node_image ~ ' names now')
+           if (_remnanode_image_moved | bool)
+         else 'nothing it runs changed, so open sessions are kept'
+           if (_remnanode_container.exists | default(false) | bool)
+         else 'there is no node container yet' }}
+
+- name: Say whether the node container is recreated
+  debug:
+    msg: "Node container: {{ _verb }} ({{ _remnanode_recreate_why }})."
+  vars:
+    _verb: >-
+      {{ 'recreated' if (_remnanode_recreate | bool)
+         else 'left running' if (_remnanode_container.exists | default(false) | bool)
+         else 'created' }}

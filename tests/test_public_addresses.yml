@@ -1,0 +1,56 @@
+---
+# tests/test_public_addresses.yml
+#
+# Offline test of tasks/setup/public_addresses.yml and its filter
+# (filter_plugins/public_ip.py, a mirror of FCP's isPublicIpLiteral):
+#   (a) the filter takes what FCP takes and refuses what FCP refuses, for both
+#       families, however the literal is written;
+#   (b) a public IPv4 passes; a private, CGNAT or benchmarking one stops the run;
+#   (c) with node_publish_ipv6 a global IPv6 is reported; a unique local one
+#       (fd00::), link-local or loopback stops the run before FCP would answer
+#       400; with node_publish_ipv6 off the v6 is never looked at.
+#
+# Run: ansible-playbook tests/test_public_addresses.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: (b) (c) each case
+      include_tasks: public_address_case.yml
+      loop_control:
+        loop_var: _case
+        label: "{{ _case.label }}"
+      loop:
+        - { label: (b) a public IPv4, v4: 203.0.113.10, refused: false }
+        - { label: (b) a private IPv4, v4: 192.168.1.5, refused: true, words: "No public IPv4" }
+        - { label: (b) a CGNAT IPv4, v4: 100.100.64.7, refused: true, words: "No public IPv4" }
+        - { label: (b) a benchmarking IPv4, v4: 198.18.4.4, refused: true, words: "No public IPv4" }
+        - { label: (c) a global IPv6 published, v4: 203.0.113.10, v6: "2001:db8::10", publish: true, refused: false }
+        - { label: (c) a ULA IPv6 published, v4: 203.0.113.10, v6: "fd00::10", publish: true, refused: true, words: "is not a public address" }
+        - { label: (c) a link-local IPv6 published, v4: 203.0.113.10, v6: "fe80::10", publish: true, refused: true, words: "-e node_publish_ipv6=false" }
+        - { label: (c) a ULA IPv6 not published, v4: 203.0.113.10, v6: "fd00::10", publish: false, refused: false }
+
+    # After the role was included: its filter plugins load with it.
+    - name: (a) the filter, as FCP's check
+      assert:
+        that:
+          - "'203.0.113.10' | fcp_public_address('v4')"
+          - "'8.8.8.8' | fcp_public_address('v4')"
+          - "not ('10.0.0.1' | fcp_public_address('v4'))"
+          - "not ('100.64.0.1' | fcp_public_address('v4'))"
+          - "not ('172.20.1.1' | fcp_public_address('v4'))"
+          - "not ('198.18.0.1' | fcp_public_address('v4'))"
+          - "not ('224.0.0.1' | fcp_public_address('v4'))"
+          - "not ('0.1.2.3' | fcp_public_address('v4'))"
+          - "not ('2001:db8::1' | fcp_public_address('v4'))"
+          - "not ('not-an-ip' | fcp_public_address('v4'))"
+          - "'2001:db8::1' | fcp_public_address('v6')"
+          - "'[2a01:4f8::1]' | fcp_public_address('v6')"
+          - "not ('fd00::1' | fcp_public_address('v6'))"
+          - "not ('fc12:3456::1' | fcp_public_address('v6'))"
+          - "not ('fe80::1%eth0' | fcp_public_address('v6'))"
+          - "not ('::1' | fcp_public_address('v6'))"
+          - "not ('::ffff:203.0.113.10' | fcp_public_address('v6'))"
+          - "not ('ff02::1' | fcp_public_address('v6'))"
+          - "not ('203.0.113.10' | fcp_public_address('v6'))"
+        success_msg: "(a) the filter matches FCP's check."
