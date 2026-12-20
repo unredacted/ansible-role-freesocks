@@ -15,7 +15,9 @@
 #   (e) force_reinstall_remnawave: recreated;
 #   (f) the compose settings changed (remnanode_compose.yml): recreated;
 #   (g) structural: setup/remnawave.yml decides through this file, before the
-#       container comes up, and its recreate reads nothing but the decision.
+#       container comes up, and its recreate reads nothing but the decision;
+#   (h) the container inspection (its environment holds the panel's node
+#       secret) is no_log and dropped: only its existence and image ID stay.
 #
 # Run: ansible-playbook tests/test_node_recreate.yml
 - hosts: localhost
@@ -146,6 +148,21 @@
             that:
               - _remnanode_recreate | bool
               - "'compose settings changed' in _remnanode_recreate_why"
+
+        # (h)
+        - name: (h) Only the container's existence and image ID are kept
+          assert:
+            that:
+              - _remnanode_inspect is none
+              - _remnanode_container.keys() | sort == ['exists', 'image']
+        - name: (h) Read setup/remnanode_recreate.yml
+          set_fact:
+            _rc: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/remnanode_recreate.yml') }}"
+        - name: (h) The inspection task is no_log
+          assert:
+            that:
+              - "'no_log: true' in _rc.split('register: _remnanode_inspect')[1].split('- name:')[0]"
+              - "_rc.count('docker_container_info') == 1"
 
         - name: Read the mock's state
           uri: { url: "{{ _mock }}/__state", return_content: yes }

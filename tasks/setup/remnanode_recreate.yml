@@ -15,11 +15,24 @@
 #
 # Sets _remnanode_recreate (bool) and _remnanode_recreate_why (words).
 
+# The inspection carries the container's whole environment, the panel's node
+# secret included: never shown, and dropped once its two facts are kept.
 - name: Read the node container
   community.docker.docker_container_info:
     name: remnanode
-  register: _remnanode_container
+  register: _remnanode_inspect
   become: "{{ _fcp_become | default(true) }}"
+  no_log: true
+
+- name: Keep whether the node container exists and its image ID
+  set_fact:
+    _remnanode_container: >-
+      {{ {'exists': (_remnanode_inspect.exists | default(false) | bool),
+          'image': ((_remnanode_inspect.container | default({}, true)).Image | default(''))} }}
+
+- name: Drop the node container's inspection
+  set_fact:
+    _remnanode_inspect: null
 
 - name: Read the image the node's reference names now
   community.docker.docker_image_info:
@@ -31,9 +44,9 @@
 - name: Compare the container's image with the reference's
   set_fact:
     _remnanode_image_moved: >-
-      {{ (_remnanode_container.exists | default(false) | bool)
+      {{ (_remnanode_container.exists | bool)
          and (_remnanode_image_now.images | default([]) | length > 0)
-         and ((_remnanode_container.container.Image | default('')) != _remnanode_image_now.images[0].Id) }}
+         and (_remnanode_container.image != _remnanode_image_now.images[0].Id) }}
 
 - name: Decide whether the node container is recreated
   set_fact:
@@ -49,7 +62,7 @@
          else ('it runs another image than ' ~ remnawave_node_image ~ ' names now')
            if (_remnanode_image_moved | bool)
          else 'nothing it runs changed, so open sessions are kept'
-           if (_remnanode_container.exists | default(false) | bool)
+           if (_remnanode_container.exists | bool)
          else 'there is no node container yet' }}
 
 - name: Say whether the node container is recreated
@@ -58,5 +71,5 @@
   vars:
     _verb: >-
       {{ 'recreated' if (_remnanode_recreate | bool)
-         else 'left running' if (_remnanode_container.exists | default(false) | bool)
+         else 'left running' if (_remnanode_container.exists | bool)
          else 'created' }}
