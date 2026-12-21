@@ -27,10 +27,10 @@
   connection: local
   gather_facts: false
   vars:
-    _port: 8838
-    _mock: "http://127.0.0.1:8838"
+    _port: 8839
+    _mock: "http://127.0.0.1:8839"
     _dir: "{{ playbook_dir }}/.token-renew"
-    fcp_api_url: "http://127.0.0.1:8838"
+    fcp_api_url: "http://127.0.0.1:8839"
     operation_mode: deploy
     _fcp_become: false
     fcp_enroll_state_dir: "{{ playbook_dir }}/.token-renew/state"
