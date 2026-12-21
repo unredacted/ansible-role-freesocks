@@ -125,6 +125,34 @@
       Look at the node in Admin -> Servers.
   when: _fcp_view.json.registration.state != 'ready'
 
+# FCP HOLDS a report of an enrolled node at another address (a re-IP, a rebuilt
+# host, a switch to node_address_interface) until an admin approves it (FCP
+# docs/servers.md "A report at another address is held for an admin"). The
+# registration still reads ready, but the backend keeps dialing the address
+# FCP has, so going on would end the run "done" with the node offline. Stop
+# before the machine is touched; after the approval FCP serves a new machine
+# revision, which the next run applies. An FCP without `pendingEndpoint` in its
+# view holds nothing the role can see.
+- name: Stop while FCP holds a move of this node for an admin
+  fail:
+    msg: >-
+      FCP is holding a move of {{ node_name }} for an admin. This run reports it at
+      {{ _p.managementAddress }}:{{ _p.managementPort }} (public IPv4 {{ _p.publicV4 | default('none', true) }}{{
+      (', IPv6 ' ~ _p.publicV6) if _p.publicV6 else '' }}), but FCP still has it at
+      {{ _p.current.managementAddress }}:{{ _p.current.managementPort }} (public IPv4 {{ _p.current.publicV4 | default('none', true) }}{{
+      (', IPv6 ' ~ _p.current.publicV6) if _p.current.publicV6 else '' }}),
+      so the backend keeps dialing the old address and the node stays offline.
+      In FCP open Admin -> Servers -> {{ node_name }} and press "Approve the new
+      address" if this machine moved (or "Reject" if it did not), then run again.
+      If the old address is still right, run again with it
+      (node_management_address / node_address_interface, node_public_address).
+      This run changed nothing on the node container.
+  vars:
+    _p: "{{ _fcp_view.json.pendingEndpoint }}"
+  when:
+    - _fcp_view.json.pendingEndpoint is defined
+    - _fcp_view.json.pendingEndpoint is mapping
+
 # FCP has taken the mode (it refuses one it is not set up for, and refuses a
 # change), so the machine can carry it from here: a later run may omit it. Until
 # this point nothing was written, which is what lets a refused mode be corrected

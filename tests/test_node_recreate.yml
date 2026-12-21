@@ -1,0 +1,192 @@
+---
+# tests/test_node_recreate.yml
+#
+# Offline test of tasks/setup/remnanode_recreate.yml against the mock Docker
+# Engine API (tests/mock_docker.py): the node container is recreated (every
+# open session dropped) only for a change it runs.
+#   (a) no node container yet: nothing to recreate;
+#   (b) a repeat deploy, the container on the image its reference names: left
+#       running;
+#   (c) `update` with nothing new: left running too (it used to recreate on
+#       every update);
+#   (d) `update` after the reference moved to another image (the mock derives
+#       an image ID from its reference, so the container runs "3.4.1" while
+#       the reference names "3.4.2"): recreated;
+#   (e) force_reinstall_remnawave: recreated;
+#   (f) the compose settings changed (remnanode_compose.yml): recreated;
+#   (g) structural: setup/remnawave.yml decides through this file, before the
+#       container comes up, and its recreate reads nothing but the decision;
+#   (h) the container inspection (its environment holds the panel's node
+#       secret) is no_log and dropped: only its existence and image ID stay.
+#
+# Run: ansible-playbook tests/test_node_recreate.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _port: 8838
+    _mock: "http://127.0.0.1:8838"
+    _dir: "{{ playbook_dir }}/.recreate"
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    _fcp_become: false
+    _image: "remnawave/node:3.4.2"
+    remnawave_node_image: "{{ _image }}"
+  environment:
+    DOCKER_HOST: "tcp://127.0.0.1:8838"
+    DOCKER_CONFIG: "{{ playbook_dir }}/.recreate/docker"
+  tasks:
+    - name: Start from a clean scratch directory
+      file:
+        path: "{{ _dir }}"
+        state: absent
+
+    - name: Create the scratch directories
+      file:
+        path: "{{ _dir }}/docker"
+        state: directory
+        mode: '0755'
+
+    - name: Write the empty Docker config
+      copy:
+        content: "{}\n"
+        dest: "{{ _dir }}/docker/config.json"
+        mode: '0600'
+
+    - name: Start the mock Docker API
+      command: python3 {{ playbook_dir }}/mock_docker.py {{ _port }} {{ _dir }}/hosts
+      async: 600
+      poll: 0
+
+    - name: Wait for the mock
+      uri:
+        url: "{{ _mock }}/__state"
+        status_code: 200
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+
+    - block:
+        # (a)
+        - name: (a) Scenario, no container
+          uri: { url: "{{ _mock }}/__scenario", method: POST, body_format: json, body: { images: ["{{ _image }}"] } }
+        - name: (a) Decide
+          include_role: { name: ansible-role-freesocks, tasks_from: setup/remnanode_recreate.yml }
+          vars: { operation_mode: deploy, force_reinstall_remnawave: false, _remnanode_compose_recreate: false }
+        - name: (a) Nothing to recreate
+          assert:
+            that:
+              - not (_remnanode_recreate | bool)
+              - "'no node container yet' in _remnanode_recreate_why"
+
+        # (b) and (c)
+        - name: (b) Scenario, the container on the reference's image
+          uri:
+            url: "{{ _mock }}/__scenario"
+            method: POST
+            body_format: json
+            body:
+              images: ["{{ _image }}"]
+              containers: [{ Name: remnanode, Image: "{{ _image }}" }]
+        - name: (b) Decide on a repeat deploy
+          include_role: { name: ansible-role-freesocks, tasks_from: setup/remnanode_recreate.yml }
+          vars: { operation_mode: deploy, force_reinstall_remnawave: false, _remnanode_compose_recreate: false }
+        - name: (b) Left running
+          assert:
+            that:
+              - not (_remnanode_recreate | bool)
+              - "'open sessions are kept' in _remnanode_recreate_why"
+        - name: (c) Decide on an update with nothing new
+          include_role: { name: ansible-role-freesocks, tasks_from: setup/remnanode_recreate.yml }
+          vars: { operation_mode: update, force_reinstall_remnawave: false, _remnanode_compose_recreate: false }
+        - name: (c) Left running
+          assert:
+            that:
+              - not (_remnanode_recreate | bool)
+            success_msg: "an update with nothing new keeps every open session."
+
+        # (d)
+        - name: (d) Scenario, the reference moved to another image
+          uri:
+            url: "{{ _mock }}/__scenario"
+            method: POST
+            body_format: json
+            body:
+              images: ["{{ _image }}", "remnawave/node:3.4.1"]
+              containers: [{ Name: remnanode, Image: "remnawave/node:3.4.1" }]
+        - name: (d) Decide on the update
+          include_role: { name: ansible-role-freesocks, tasks_from: setup/remnanode_recreate.yml }
+          vars: { operation_mode: update, force_reinstall_remnawave: false, _remnanode_compose_recreate: false }
+        - name: (d) Recreated for the new image
+          assert:
+            that:
+              - _remnanode_recreate | bool
+              - "'another image than remnawave/node:3.4.2' in _remnanode_recreate_why"
+
+        # (e) and (f), the container on the reference's image
+        - name: (e) Scenario
+          uri:
+            url: "{{ _mock }}/__scenario"
+            method: POST
+            body_format: json
+            body:
+              images: ["{{ _image }}"]
+              containers: [{ Name: remnanode, Image: "{{ _image }}" }]
+        - name: (e) Decide with force_reinstall_remnawave
+          include_role: { name: ansible-role-freesocks, tasks_from: setup/remnanode_recreate.yml }
+          vars: { operation_mode: update, force_reinstall_remnawave: true, _remnanode_compose_recreate: false }
+        - name: (e) Recreated
+          assert:
+            that:
+              - _remnanode_recreate | bool
+              - "'force_reinstall_remnawave' in _remnanode_recreate_why"
+        - name: (f) Decide after the compose settings changed
+          include_role: { name: ansible-role-freesocks, tasks_from: setup/remnanode_recreate.yml }
+          vars: { operation_mode: deploy, force_reinstall_remnawave: false, _remnanode_compose_recreate: true }
+        - name: (f) Recreated
+          assert:
+            that:
+              - _remnanode_recreate | bool
+              - "'compose settings changed' in _remnanode_recreate_why"
+
+        # (h)
+        - name: (h) Only the container's existence and image ID are kept
+          assert:
+            that:
+              - _remnanode_inspect is none
+              - _remnanode_container.keys() | sort == ['exists', 'image']
+        - name: (h) Read setup/remnanode_recreate.yml
+          set_fact:
+            _rc: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/remnanode_recreate.yml') }}"
+        - name: (h) The inspection task is no_log
+          assert:
+            that:
+              - "'no_log: true' in _rc.split('register: _remnanode_inspect')[1].split('- name:')[0]"
+              - "_rc.count('docker_container_info') == 1"
+
+        - name: Read the mock's state
+          uri: { url: "{{ _mock }}/__state", return_content: yes }
+          register: _s
+        - name: Nothing was written to a container
+          assert:
+            that:
+              - _s.json.container_ops | length == 0
+
+        # (g)
+        - name: (g) Read setup/remnawave.yml
+          set_fact:
+            _rw: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/remnawave.yml') }}"
+        - name: (g) The decision comes first and is all the recreate reads
+          assert:
+            that:
+              - "_rw.index('include_tasks: setup/remnanode_recreate.yml') < _rw.index('community.docker.docker_compose_v2:')"
+              - "\"'always' if (_remnanode_recreate | bool) else 'auto'\" in _rw"
+              - "'operation_mode' not in _rw"
+            success_msg: "remnawave.yml recreates on the decision alone."
+      always:
+        - name: Stop the mock
+          shell: "pkill -f '[m]ock_docker.py {{ _port }}' || true"
+        - name: Remove the scratch directory
+          file:
+            path: "{{ _dir }}"
+            state: absent

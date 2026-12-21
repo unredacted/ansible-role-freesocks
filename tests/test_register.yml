@@ -35,7 +35,10 @@
 #       under the old name and the machine keeps it;
 #   (p) a node FCP renamed: the run follows it under the new name and the
 #       machine carries it, the old one kept as a former name;
-#   (q) the role never called the deleted edges routes.
+#   (q) the role never called the deleted edges routes;
+#   (r) a run reporting the node at another address stops on FCP's hold
+#       (both addresses and the button named, no bootstrap); once an admin
+#       approves, the next run goes through on the new machine revision.
 #
 # Run: ansible-playbook tests/test_register.yml
 - hosts: localhost
@@ -153,6 +156,81 @@
               - _fcp_view.json.mode.slug == 'privacy-reality'
               - _state.json.secrets_served == 2
             success_msg: "rerun is observations only."
+
+        # (r) a run reporting an enrolled node at another address: FCP holds the
+        # move for an admin, so the run stops with the addresses and what to
+        # press, before the bootstrap; approved, the next run goes through.
+        - name: Create the moving node's install dir
+          file:
+            path: "{{ playbook_dir }}/.reg-move"
+            state: directory
+        - name: Enroll the moving node at its first address
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/register_node.yml
+          vars:
+            node_name: "moving-node-one"
+            remnawave_node_install_dir: "{{ playbook_dir }}/.reg-move"
+        - name: Read the secrets served so far
+          uri:
+            url: "{{ _mock }}/__state"
+            return_content: yes
+          register: _before_move
+        - name: A held move must stop the run
+          block:
+            - name: Report the node at a new address
+              include_role:
+                name: ansible-role-freesocks
+                tasks_from: providers/fcp/register_node.yml
+              vars:
+                node_name: "moving-node-one"
+                remnawave_node_install_dir: "{{ playbook_dir }}/.reg-move"
+                remnawave_node_address_effective: "100.100.64.99"
+                _public_v4: "198.51.100.7"
+            - name: (r) Unreached
+              assert:
+                that: [false]
+                fail_msg: "A held move went on to the bootstrap."
+          rescue:
+            - name: Read the mock's state
+              uri:
+                url: "{{ _mock }}/__state"
+                return_content: yes
+              register: _state
+            - name: Assert the run stopped on the hold, before the bootstrap
+              assert:
+                that:
+                  - _fcp_view.json.registration.state == 'ready'
+                  - _fcp_view.json.pendingEndpoint.managementAddress == '100.100.64.99'
+                  - "'holding a move of moving-node-one' in ansible_failed_result.msg"
+                  - "'100.100.64.99:2222 (public IPv4 198.51.100.7)' in ansible_failed_result.msg"
+                  - "'100.100.64.7:2222 (public IPv4 203.0.113.10)' in ansible_failed_result.msg"
+                  - "'Approve the new address' in ansible_failed_result.msg"
+                  - _state.json.secrets_served == _before_move.json.secrets_served
+                success_msg: "a held move stops the run before the bootstrap, naming both addresses."
+        - name: An admin approves the move
+          uri:
+            url: "{{ _mock }}/__decide"
+            method: POST
+            body_format: json
+            body: { slug: panel-a, name: moving-node-one, approve: true }
+        - name: Run again at the new address
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: providers/fcp/register_node.yml
+          vars:
+            node_name: "moving-node-one"
+            remnawave_node_install_dir: "{{ playbook_dir }}/.reg-move"
+            remnawave_node_address_effective: "100.100.64.99"
+            _public_v4: "198.51.100.7"
+        - name: Assert the approved move went through
+          assert:
+            that:
+              - _fcp_view.json.pendingEndpoint is none
+              - _fcp_bootstrap.machineRevision | int == 2
+              - remnawave_panel_secret_key | length > 0
+            success_msg: "approved, the next run gets the new machine revision."
+          no_log: true
 
         # (b2) a mode the backend is not set up for is refused, and nothing of
         # it stays on the machine: the next run passes a corrected mode.
