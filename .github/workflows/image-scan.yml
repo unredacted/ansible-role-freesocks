@@ -1,0 +1,166 @@
+# Known CVEs in the node image the role deploys (remnawave_node_image in
+# defaults/main.yml): the container every node runs, Xray included, facing the
+# internet. Nothing else looks inside it.
+#
+# Grype runs from its digest-pinned image (.github/ci-tools/Dockerfile, which
+# Dependabot keeps current), not through a scanner action: a mutable tag on a
+# scanner action is how trivy-action's users were hit in March 2026. Only CVEs
+# with a released fix are reported (--only-fixed). Findings go to code scanning
+# (the Security tab, category image/remnawave-node). Alerts alone go unread, so
+# the run on main also keeps ONE issue open while the image has a critical
+# finding, and closes it when none remains. The fix is a newer node image:
+# FCP's client checks must prove its Xray first (see the FCP repository's
+# client-compatibility workflow), then remnawave_node_image moves.
+name: Node image scan
+
+on:
+  schedule:
+    - cron: '30 9 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'defaults/main.yml'
+      - '.github/ci-tools/Dockerfile'
+      - '.github/workflows/image-scan.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'defaults/main.yml'
+      - '.github/ci-tools/Dockerfile'
+      - '.github/workflows/image-scan.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # SARIF upload. A pull_request run may upload with a read-only token too:
+      # code scanning always accepts results from that event.
+      security-events: write
+    outputs:
+      critical: ${{ steps.summary.outputs.critical }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Read the node image and the Grype image
+        run: |
+          set -euo pipefail
+          node="$(sed -nE 's/^remnawave_node_image:[[:space:]]*"?([^"[:space:]]+)"?.*$/\1/p' defaults/main.yml)"
+          if [ -z "$node" ] || [ "$(wc -l <<< "$node")" -ne 1 ]; then
+            echo "::error::expected one remnawave_node_image in defaults/main.yml, got: $node"
+            exit 1
+          fi
+          grype="$(grep -oE '^FROM anchore/grype:[^ ]+@sha256:[0-9a-f]{64}' .github/ci-tools/Dockerfile | cut -d' ' -f2)"
+          if [ -z "$grype" ] || [ "$(wc -l <<< "$grype")" -ne 1 ]; then
+            echo "::error::expected one digest-pinned FROM anchore/grype:… in .github/ci-tools/Dockerfile, got: $grype"
+            exit 1
+          fi
+          echo "NODE_IMAGE=$node" >> "$GITHUB_ENV"
+          echo "GRYPE_IMAGE=$grype" >> "$GITHUB_ENV"
+
+      - name: Pull the node image
+        run: docker pull "$NODE_IMAGE"
+
+      # The table goes to this log; the SARIF and JSON to the steps below.
+      - name: Scan with Grype
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/grype"
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$RUNNER_TEMP/grype:/out" \
+            "$GRYPE_IMAGE" "docker:$NODE_IMAGE" --only-fixed \
+            -o table -o sarif=/out/grype.sarif -o json=/out/grype.json
+
+      - name: Job summary
+        id: summary
+        run: |
+          set -euo pipefail
+          counts="$(jq -r '[.matches[].vulnerability.severity] as $s
+            | [["Critical", "High", "Medium", "Low", "Negligible", "Unknown"][] as $k
+              | ($s | map(select(. == $k)) | length) as $n | select($n > 0) | "\($n) \($k)"]
+            | join(", ")' "$RUNNER_TEMP/grype/grype.json")"
+          echo "- \`$NODE_IMAGE\`: ${counts:-no fixable CVEs}" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/report"
+          jq -c '[.matches[] | select(.vulnerability.severity == "Critical") | {
+              id: .vulnerability.id, package: .artifact.name, version: .artifact.version,
+              fixed: (.vulnerability.fix.versions | join(", ")),
+              path: (.artifact.locations[0].path // "")}] | unique' \
+            "$RUNNER_TEMP/grype/grype.json" > "$RUNNER_TEMP/report/critical.json"
+          echo "critical=$(jq length "$RUNNER_TEMP/report/critical.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to code scanning
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/grype/grype.sarif
+          category: image/remnawave-node
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: critical
+          path: ${{ runner.temp }}/report/critical.json
+          retention-days: 3
+
+  # One issue, kept in step with main's latest scan. Pull requests never touch
+  # it, and a failed scan leaves it as it is.
+  report:
+    needs: scan
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE_TITLE: 'Node image scan: critical CVEs with a released fix'
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: critical
+          path: report
+      - name: Open, update or close the issue
+        run: |
+          set -euo pipefail
+          node="$(sed -nE 's/^remnawave_node_image:[[:space:]]*"?([^"[:space:]]+)"?.*$/\1/p' defaults/main.yml)"
+          total="$(jq length report/critical.json)"
+          existing="$(gh issue list --state open --search "\"$ISSUE_TITLE\" in:title" \
+            --json number --jq '.[0].number // empty')"
+          if [ "$total" -eq 0 ]; then
+            if [ -n "$existing" ]; then
+              gh issue close "$existing" --comment "\`$node\` has no critical CVE with a released fix ($RUN_URL). Closing automatically."
+            fi
+            exit 0
+          fi
+          {
+            echo "The daily scan found **$total** critical CVEs with a released fix in \`$node\`, the image every node runs ([run]($RUN_URL))."
+            echo
+            echo "| CVE | Package | Installed | Fixed in | Path |"
+            echo "|---|---|---|---|---|"
+            jq -r '.[:150][] | "| \(.id) | `\(.package)` | \(.version) | \(.fixed) | `\(.path)` |"' report/critical.json
+            echo
+            echo "The fix is a newer node image. Its Xray must be one FCP's client checks prove before remnawave_node_image moves; a finding that does not apply is dismissed in the Security tab."
+            echo
+            echo "_Filed automatically by \`.github/workflows/image-scan.yml\`._"
+          } > body.md
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body-file body.md
+            echo "updated issue #$existing"
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file body.md
+          fi
