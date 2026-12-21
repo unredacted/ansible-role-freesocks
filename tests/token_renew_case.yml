@@ -1,0 +1,32 @@
+---
+# tests/token_renew_case.yml - one case of tests/test_token_renew.yml (d): a
+# renewal FCP refuses for another reason than the token's end warns and goes on
+# with the current token, leaving the state file alone. Not named test_*.
+- name: "(d) FCP answers {{ _case.status | default(_case.mode) }}"
+  uri:
+    url: "{{ _mock }}/__renew"
+    method: POST
+    body_format: json
+    body: "{{ {'mode': _case.mode, 'status': _case.status | default(none), 'code': _case.code | default(none)} }}"
+  when: _case.mode != 'unreachable'
+
+- name: (d) renew
+  include_role:
+    name: ansible-role-freesocks
+    tasks_from: providers/fcp/token_renew.yml
+  vars:
+    fcp_api_url: "{{ 'http://127.0.0.1:9' if _case.mode == 'unreachable' else _mock }}"
+
+- name: (d) read the file again
+  slurp:
+    src: "{{ fcp_enroll_state_file }}"
+  register: _after
+
+- name: (d) warned, the current token kept
+  assert:
+    that:
+      - _fcp_renew_action == 'warn'
+      - _fcp_renew_message is search(_case.want)
+      - fcp_api_token == 'fsv1_renewed_1'
+      - _after.content == _before.content
+    success_msg: "(d) {{ _case.want }}: warned, went on with the current token."

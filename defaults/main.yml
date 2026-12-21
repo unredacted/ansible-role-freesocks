@@ -31,6 +31,11 @@ fcp_api_url: ""
 # with a registration boundary (this backend server and, better, this node
 # name). admin:servers:manage is no role token: FCP bounds it like the register
 # scope, so on its own it never reaches the node secret. Vault it.
+# Lifetime (README "1. A token"): the fleet token stops when the admin who
+# minted it is deactivated, and from FCP's Tokens page expires within a year; a
+# register token outlives its maker and its expiry is optional. The role never
+# renews a token given here (it cannot rewrite a vault): only the one the
+# installer kept on the machine (providers/fcp/token_renew.yml).
 fcp_api_token: ""
 # The one-line installer (README "Installing a node with one line"): FCP's
 # install/node.sh passes an enrollment code (FSE-XXXX-XXXX, single use, 30
@@ -38,7 +43,9 @@ fcp_api_token: ""
 # its first FCP call, takes the node's name, mode and panel slug from FCP's
 # answer, and keeps the token root-only on the machine (a 0600 file in a 0700
 # directory, with the SHA-256 of the code, never the code). Later runs on the
-# machine with no token given use the one kept there. Never set it in an
+# machine with no token given use the one kept there, and renew it: it expires
+# a year after FCP minted it, and each deploy or update renews one older than
+# 30 days (README "The kept token renews itself"). Never set it in an
 # inventory: a code is used once.
 fcp_enroll_code: ""
 fcp_enroll_state_dir: "/etc/freesocks/enroll"

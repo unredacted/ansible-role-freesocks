@@ -45,6 +45,7 @@ REQUIRED = (
     "meta/main.yml",
     "tasks/providers/fcp/enroll.yml",
     "tasks/providers/fcp/enroll_state.yml",
+    "tasks/providers/fcp/token_renew.yml",
     "filter_plugins/fcp_enroll.py",
     "README.md",
     "LICENSE",

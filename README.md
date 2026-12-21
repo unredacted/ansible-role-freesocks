@@ -65,6 +65,17 @@ ansible-playbook -i localhost, -c local /path/to/ansible-role-freesocks-<version
 
 The code and the token never reach the output: every task that holds one carries `no_log`, and a structural test (`tests/no_log_guard.py`) fails on any that does not. A `wipe` removes the kept token once FCP has retired the node. Revoking the token in FCP (Tokens) cuts the machine off like any token.
 
+### The kept token renews itself
+
+The token the code was traded for expires a year after FCP minted it. Each `deploy` or `update` run that uses the kept token first asks FCP to renew it (`POST .../nodes/by-name/{name}/token`, FCP `docs/servers.md` "The node's token"), before any other call:
+
+- A token younger than 30 days is left alone.
+- An older one is replaced by a new one that expires a year later. The role writes it to `fcp.json` (0600, the rest of the file kept) and only then uses it. FCP keeps the old token working until the new one is first used, then a day more, so a run that stops in between goes on with the old one next time.
+- FCP no longer accepts the token (401: it expired or was revoked): the run stops. Make a new install code for the node (the same name) and run the installer again.
+- Anything else (an FCP without renewal, a node FCP does not know yet, FCP unreachable): the run notes or warns and goes on with the current token; the next run tries again.
+
+A node whose role has not run for about eleven months is flagged on FCP's Tokens page and in its alerts before its token ends: run `operation_mode=update` on it. A token given in the inventory (`fcp_api_token`, the vault) is never renewed: the role cannot rewrite a vault.
+
 ## Quick start
 
 ### 1. A token
@@ -76,6 +87,12 @@ docker compose -f docker-compose.stack.yml --env-file .env.beta run --rm --no-de
 ```
 
 Vault it as `fcp_api_token`. Add `admin:status:read` to its scopes if you turn on `fcp_status_gate`.
+
+How long a vaulted token works (FCP `docs/servers.md` "Token lifetime"):
+
+- **The fleet token** (`admin:servers:write`, or any scope but `admin:edges:register`) stops working when the admin who minted it is deactivated. Minted on FCP's Tokens page it expires within a year (FCP refuses a longer expiry for an admin scope); `mintAutomationToken` may mint one with no expiry. Before deactivating an admin, FCP's dialog names the tokens that stop with them: make new ones first.
+- **A node's register token** (`admin:edges:register`, bounded) outlives the admin who minted it. Its expiry is optional and the role does not renew a vaulted one: give it one you will see coming, or none.
+- FCP's Tokens page and its alerts flag every token used in the last 30 days that expires within 30 days, or that stopped with its maker. Mint a new one, vault it, and run again.
 
 ### 2. Deploy
 
@@ -415,7 +432,7 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `node_public_address`                 | default route          | The public IPv4 (members, the origin record, edges); set it behind NAT    |
 | `node_publish_ipv6`                   | `false`                | Report the v6 for the origin record (WebSocket)                           |
 | `node_origin_hostname`                |                        | The origin name when FCP does not manage the zone (WebSocket)             |
-| `fcp_api_url`, `fcp_api_token`        |                        | FCP and its token (vault); with neither token nor code, the token an enrollment kept on the machine |
+| `fcp_api_url`, `fcp_api_token`        |                        | FCP and its token (vault); with neither token nor code, the token an enrollment kept on the machine (renewed by each run, [above](#the-kept-token-renews-itself)) |
 | `fcp_enroll_code`                     |                        | An enrollment code (the one-line installer passes it); traded for the token, never kept |
 | `fcp_enroll_state_dir` / `_file` / `_owner` | `/etc/freesocks/enroll`, `…/fcp.json`, `root` | Where the enrollment keeps the token (0700 / 0600) |
 | `fcp_remnawave_panel_slug`            | `remnawave-primary`    | The panel's slug in FCP                                                   |
@@ -478,6 +495,15 @@ The one-line installer's part: `test_enroll.yml` runs the enrollment against the
 - a later run taking the kept token and the kept optional settings (a value given on the run wins), and a damaged file ignored;
 - the `no_log` guard (`tests/no_log_guard.py`) over the role, and over `tests/no_log_guard_bad.yml`, whose every bad task it must catch;
 - the output of a run, a rerun and a refusal at `-vvv` holding neither the code nor the token.
+
+`test_token_renew.yml` runs the kept token's renewal against the mock FCP's `POST .../by-name/{name}/token` (`/__renew` decides the answer). It covers:
+- a node FCP does not know yet (404) and a young token, both leaving the token and the file alone;
+- a renewal written 0600 with the rest of the state (the code's SHA-256 kept), then used by the next call;
+- 409 replaced, a 500 and an unreachable FCP warning and going on with the current token;
+- 401 stopping with one sentence that names a new install code;
+- a damaged state file not rewritten, the current token kept;
+- structurally: only a kept token renews, in deploy and update, after the enrollment and before any other FCP call, and the new token is written before it is used;
+- the output of a renewal at `-vvv` holding neither token.
 
 `test_release_layout.yml` builds the release tarball without its collections and checks it against the contract (`scripts/check-release.py`), and that two builds are the same bytes.
 
