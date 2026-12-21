@@ -44,14 +44,16 @@
   include_tasks: setup/takeover_migrate.yml
   when: _takeover | default(false) | bool
 
+# Recreated only for a change it runs (remnanode_recreate.yml): a repeat run,
+# `update` included, with nothing new keeps every open session.
+- name: Decide whether the node container is recreated
+  include_tasks: setup/remnanode_recreate.yml
+
 - name: Bring up the node container
   community.docker.docker_compose_v2:
     project_src: "{{ remnawave_node_install_dir }}"
     state: present
-    recreate: >-
-      {{ 'always' if ((_remnanode_compose_recreate | bool) or (force_reinstall_remnawave | bool)
-                      or (operation_mode == 'update'))
-         else 'auto' }}
+    recreate: "{{ 'always' if (_remnanode_recreate | bool) else 'auto' }}"
   become: yes
 
 - name: Wait for the node port to open

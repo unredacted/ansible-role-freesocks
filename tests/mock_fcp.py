@@ -28,6 +28,11 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
                                                                        renamed the node
   POST   /__secret {value}                                             test hook: the node
                                                                        secret bootstrap serves
+  POST   /__decide {slug, name, approve}                               test hook: an admin
+                                                                       decided a held move
+                                                                       (approve: the node
+                                                                       moves, a new machine
+                                                                       revision)
   POST   /__takeover {slug, name, state?}                              test hook: an admin
                                                                        pressed the button
                                                                        (awaiting_role)
@@ -82,6 +87,12 @@ nothing listens on, as FCP's contract takes it (a list of at most 200 integers
 from 1 to 65535; FCP keeps those of its range). Any other shape is refused.
 Reports keep it as `routerPortsFree` (None when absent).
 
+A report of an enrolled node at another management address or public IPv4
+is HELD, as FCP holds it (docs/servers.md "A report at another address is held
+for an admin"): the view's `pendingEndpoint` carries what was reported and
+`current` where the node stays; a report back at the old address drops it, and
+`/__decide` settles it. The takeover PUT never holds. Absent under `old_fcp`.
+
 A renamed node answers under its old name too (an alias), its view's `name` is
 the new one, and a token bounded to this backend alone gains the new name.
 
@@ -117,7 +128,9 @@ used (409), expired (410) in that order; a 200 marks the code used and answers
 `{enrollContractVersion, vars}` with `Cache-Control: no-store`, the optional
 keys absent when the code does not carry them. Scenarios `enroll_rate_limited`
 (429 `rate_limit.exceeded` with `details.retryAfterMs`) and
-`enroll_unavailable` (503 `node_enroll.unavailable`) answer every exchange.
+`enroll_unavailable` (503 `node_enroll.unavailable`) and `enroll_wrong_origin`
+(421 `node_enroll.wrong_origin`, FCP's message naming its node address) answer
+every exchange.
 Exchanges are counted in `enroll_exchanges`; the code itself is never kept in
 the request log.
 
@@ -308,6 +321,23 @@ def _takeover_refusal(i, body=None):
     return None
 
 
+def _moved(was, now):
+    """FCP's endpointMoved: the management address or public IPv4 differs (v6 aside)."""
+    if not was:
+        return False
+    return ((was.get("management") or {}).get("address") != (now.get("management") or {}).get("address")
+            or (was.get("publicIps") or {}).get("v4") != (now.get("publicIps") or {}).get("v4"))
+
+
+def _pending(was, now):
+    """The view's `pendingEndpoint`, as FCP's pendingEndpointView shapes it."""
+    def side(o):
+        m, ips = o.get("management") or {}, o.get("publicIps") or {}
+        return {"managementAddress": m.get("address"), "managementPort": m.get("port"),
+                "publicV4": ips.get("v4"), "publicV6": ips.get("v6")}
+    return {**side(now), "current": side(was), "at": "2026-12-20T00:00:00.000Z"}
+
+
 def _view(i, key):
     out = {k: v for k, v in i.items() if not k.startswith("_")}
     if out.get("takeover") and out["takeover"]["state"] == "none":
@@ -316,6 +346,9 @@ def _view(i, key):
         out.pop("takeover", None)
     if STATE["scenario"] != "old_fcp":
         out["firewall"] = _firewall(i, key)
+        out.setdefault("pendingEndpoint", None)
+    else:
+        out.pop("pendingEndpoint", None)  # an FCP from before held moves were in the view
     return out
 
 
@@ -444,12 +477,22 @@ class Handler(BaseHTTPRequestHandler):
             refused = _takeover_refusal(i, body)
             if refused:
                 return self._error(*refused)
-            if i.get("takeover") and i["takeover"]["state"] == "awaiting_role":
+            taking_over = bool(i.get("takeover") and i["takeover"]["state"] == "awaiting_role")
+            if taking_over:
                 i["takeover"]["state"] = "enrolled"
             if i["mode"]["slug"] != body.get("mode"):
                 return self._error(409, "servers.mode_change_needs_admin", "A node keeps its mode")
             if i["retirement"]:
                 return self._error(409, "servers.node_retiring", "This node is being retired")
+            # FCP's enroll: a report at another address is HELD for an admin;
+            # the rest is taken, the endpoint stays. Back at the old one, the
+            # hold drops.
+            if not taking_over and _moved(i.get("_observed"), obs):
+                i["pendingEndpoint"] = _pending(i["_observed"], obs)
+                obs = {**obs, "management": i["_observed"]["management"],
+                       "publicIps": i["_observed"].get("publicIps") or {}}
+            else:
+                i["pendingEndpoint"] = None
             i["_observed"] = obs
             i["registration"]["generation"] += 1
         else:
@@ -581,6 +624,19 @@ class Handler(BaseHTTPRequestHandler):
             STATE["secret"] = self._body().get("value")
             self._send(200, {"ok": True})
             return True
+        if self.path == "/__decide":
+            body = self._body()
+            i, _ = _find(body.get("slug"), body.get("name"))
+            if not i or not i.get("pendingEndpoint"):
+                return self._error(409, "servers.no_pending_endpoint", "No new address is waiting")
+            p = i["pendingEndpoint"]
+            if body.get("approve"):
+                i["_observed"] = {**(i["_observed"] or {}),
+                                  "management": {"address": p["managementAddress"], "port": p["managementPort"]},
+                                  "publicIps": {k: v for k, v in (("v4", p["publicV4"]), ("v6", p["publicV6"])) if v}}
+                i["machineRevision"] += 1  # FCP's movedEndpoint: a new machine revision
+            i["pendingEndpoint"] = None
+            return self._send(200, {"approved": bool(body.get("approve"))})
         if self.path == "/__takeover":
             body = self._body()
             i, _ = _find(body.get("slug"), body.get("name"))
@@ -625,6 +681,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(429, "rate_limit.exceeded", "Too many requests", {"retryAfterMs": 1500000})
         if STATE["scenario"] == "enroll_unavailable":
             return self._error(503, "node_enroll.unavailable", "Enrollment codes are not set up")
+        if STATE["scenario"] == "enroll_wrong_origin":
+            # FCP's wrongOrigin (httpNodeEnroll.ts): a request that did not come
+            # through the node API origin; the code is not looked at, so not used.
+            return self._error(421, "node_enroll.wrong_origin",
+                               "Use the node address this FCP shows: https://nodes.fcp.example")
         try:
             body = self._body()
         except ValueError:

@@ -112,9 +112,13 @@ A machine deployed before modes existed carries a purpose instead (`direct`, `fr
 ### 3. Update, wipe
 
 ```sh
-ansible-playbook playbook.yml -e target=node1 -e operation_mode=update   # new image, re-report
+ansible-playbook playbook.yml -e target=node1 -e operation_mode=update   # pull the image again, re-report
 ansible-playbook playbook.yml -e target=node1 -e operation_mode=wipe     # retire
 ```
+
+`update` pulls `remnawave_node_image` again even when the machine has it, so a tag that moved brings its new image. The node container is recreated, dropping every open session, only for a change it runs: the container runs another image than the reference names now, the compose file's settings changed (a new image reference, a new secret, a new setting), or `-e force_reinstall_remnawave=true`. An `update` (or a repeat `deploy`) with nothing new leaves the running container alone, and the run says which and why.
+
+If the run reports the node at another address than FCP has (a re-IP, a rebuilt host, a switch to `node_address_interface`), FCP holds the move for an admin and the backend keeps dialing the old address. The run then stops before it touches the node container, naming both addresses: approve the move in FCP (**Servers -> the node -> Approve the new address**, or **Reject** if the machine did not move), then run again.
 
 A repeat `deploy` (or `update`) leaves the node's secret alone. FCP serves a new one on every run (the panel mints a new node certificate on each request), and writing it out would recreate the container and drop every open session. The node keeps the one it has while it is for the same panel CA and JWT key and its certificate (three years) has started and has at least `remnawave_node_secret_min_days` left; otherwise, or with `-e remnawave_node_rotate_secret=true` (or `force_reinstall_remnawave`), it gets FCP's new one and the container is recreated. The run says which, and why, never the secret.
 

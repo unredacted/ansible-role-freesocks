@@ -173,6 +173,13 @@ def fcp_enroll_outcome(result, persisted=None, code_sha256=""):
             msg = "FCP refuses more enrollment attempts from this address for now: run the installer again later."
     elif status == 503:
         msg = "This FCP cannot check enrollment codes (it is not set up for them yet): ask its admin, or use With Ansible in FCP."
+    elif status == 421:
+        # FCP answers enrollment only through its node API origin and says
+        # which one (node_enroll.wrong_origin); the code was not looked at.
+        said = err.get("message") if isinstance(err.get("message"), str) else ""
+        said = " ".join(said.split()).rstrip(".")[:200]
+        msg = "FCP answers enrollment only at its node address, not at the one this command used%s: copy the whole command from FCP again (the code was not used)." % (
+            (" (FCP says: %s)" % said) if said else "")
     elif status == 400:
         msg = "FCP could not read the enrollment request: this FCP and this node role release do not match."
     elif status <= 0:

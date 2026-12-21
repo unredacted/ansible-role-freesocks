@@ -26,13 +26,26 @@
       {{ ((ansible_default_ipv6 | default({})).address | default(''))
          if (node_publish_ipv6 | bool) else '' }}
 
+# What FCP itself takes as public (filter_plugins/public_ip.py mirrors its
+# check), so an address it would refuse with 400 stops the run here instead.
 - name: Assert a public IPv4 was found
   assert:
     that:
       - _public_v4 | length > 0
-      - _public_v4 is match('^(\d{1,3}\.){3}\d{1,3}$')
-      - not (_public_v4 is match('^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)'))
+      - _public_v4 | fcp_public_address('v4')
     fail_msg: >-
       No public IPv4 was found on this machine (detected '{{ _public_v4 }}').
       Set node_public_address to the address members, edges or the origin
       record should use, or make sure the default route carries a public one.
+
+- name: Assert the IPv6 to publish is public
+  assert:
+    that:
+      - _public_v6 | fcp_public_address('v6')
+    fail_msg: >-
+      node_publish_ipv6 is on, but the IPv6 on this machine's default route
+      ('{{ _public_v6 }}') is not a public address (a unique local fc00::/7 such
+      as fd00::, link-local, loopback or IPv4-mapped), and FCP refuses it. Give
+      the machine a global IPv6 on its default route, or run with
+      -e node_publish_ipv6=false.
+  when: _public_v6 | length > 0

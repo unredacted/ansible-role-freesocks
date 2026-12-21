@@ -1,0 +1,30 @@
+---
+# tests/public_address_case.yml - one case of tests/test_public_addresses.yml
+# (a loop helper, deliberately not named test_* so run.sh does not run it).
+- name: "{{ _case.label }}"
+  block:
+    - name: "{{ _case.label }}: detect"
+      include_role:
+        name: ansible-role-freesocks
+        tasks_from: setup/public_addresses.yml
+      vars:
+        ansible_default_ipv4: { address: "{{ _case.v4 }}" }
+        ansible_default_ipv6: { address: "{{ _case.v6 | default('') }}" }
+        node_public_address: ""
+        node_publish_ipv6: "{{ _case.publish | default(false) }}"
+    - name: "{{ _case.label }}: note the result"
+      set_fact:
+        _case_failed: false
+        _case_msg: ""
+  rescue:
+    - name: "{{ _case.label }}: note the refusal"
+      set_fact:
+        _case_failed: true
+        _case_msg: "{{ ansible_failed_result.msg | default('') }}"
+
+- name: "{{ _case.label }}: assert"
+  assert:
+    that:
+      - (_case_failed | bool) == (_case.refused | bool)
+      - (_case.words | default('')) in _case_msg
+      - (_case_failed | bool) or (_public_v6 == ((_case.v6 | default('')) if (_case.publish | default(false) | bool) else ''))
