@@ -1,0 +1,48 @@
+# Dependabot version updates.
+#
+# The workflows' actions, and the tool images they `docker run`
+# (.github/ci-tools/Dockerfile). Nothing auto-merges.
+#
+# Not here, on purpose:
+#  - remnawave_node_image (defaults/main.yml): the image every node runs. Its
+#    version is a decision (the Xray it bundles must be one FCP's client checks
+#    prove), so it moves by hand; .github/workflows/image-scan.yml scans it.
+#  - release/collections.json: Ansible Galaxy is not a Dependabot ecosystem.
+#    The collections are pinned by SHA-256 there, and community.docker stays on
+#    3.x while Debian 12's ansible-core 2.14 is supported.
+#
+# COOLDOWN: 1 day, as in FCP: a release waits a day before a PR proposes it.
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Etc/UTC
+    cooldown:
+      default-days: 1
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore(ci)
+    groups:
+      actions:
+        patterns: ['*']
+
+  - package-ecosystem: docker
+    directory: /.github/ci-tools
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Etc/UTC
+    cooldown:
+      default-days: 1
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore(ci)
+    groups:
+      ci-tools:
+        patterns: ['*']
