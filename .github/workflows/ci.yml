@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned: verified against ansible-core 2.21.x (2.19+ lazy templating).
@@ -63,7 +63,7 @@ jobs:
     # takeover files ~2.3 min): 15 cut it off at "All tests passed".
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install ansible-core
@@ -114,7 +114,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Build the tarball
@@ -125,7 +125,7 @@ jobs:
         run: |
           python3 scripts/build-release.py 2.0.0 --out dist-again
           cmp dist/ansible-role-freesocks-2.0.0.tar.gz dist-again/ansible-role-freesocks-2.0.0.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ci-release
           path: dist/
@@ -152,10 +152,10 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             ansible-core ca-certificates curl tar python3 python3-requests git
           ansible --version | head -1
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ci-release
           path: dist
