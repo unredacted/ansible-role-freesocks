@@ -49,7 +49,7 @@ jobs:
     outputs:
       critical: ${{ steps.summary.outputs.critical }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -106,7 +106,7 @@ jobs:
           sarif_file: ${{ runner.temp }}/grype/grype.sarif
           category: image/remnawave-node
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: critical
           path: ${{ runner.temp }}/report/critical.json
@@ -130,10 +130,10 @@ jobs:
       ISSUE_TITLE: 'Node image scan: critical CVEs with a released fix'
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: critical
           path: report

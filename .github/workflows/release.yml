@@ -22,7 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Read the version from the tag
         id: version
         run: |
@@ -39,7 +39,7 @@ jobs:
         run: |
           python3 scripts/build-release.py "${{ steps.version.outputs.version }}" --out dist-again
           cmp dist/*.tar.gz dist-again/*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release
           path: dist/
@@ -65,8 +65,8 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             ansible-core ca-certificates curl tar python3 python3-requests
           ansible --version | head -1
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release
           path: dist
@@ -80,8 +80,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release
           path: dist
