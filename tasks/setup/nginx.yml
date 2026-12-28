@@ -124,6 +124,14 @@
       - remnawave_nginx_loopback_sources | int <= 254
     fail_msg: "remnawave_nginx_loopback_sources must be 1 to 254"
 
+- name: Assert the relay buffer size is usable
+  assert:
+    that:
+      - remnawave_nginx_relay_buffer_kb | string is match('^[0-9]+$')
+      - remnawave_nginx_relay_buffer_kb | int >= 4
+      - remnawave_nginx_relay_buffer_kb | int <= 64
+    fail_msg: "remnawave_nginx_relay_buffer_kb must be a whole number from 4 to 64"
+
 - name: Raise the kernel's connection limits
   include_tasks: setup/front_sysctl.yml
   when: remnawave_front_kernel_tuning | bool

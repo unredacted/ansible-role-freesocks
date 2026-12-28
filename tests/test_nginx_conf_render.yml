@@ -9,6 +9,8 @@
 #   (b) each HTTP/1.1 route proxies the path and what lies under it to its
 #       loopback port with the upgrade headers, from a spread of loopback
 #       source addresses; an h2c route is gRPC (and only then is HTTP/2 on);
+#       The relay buffer is the role's (16k), with the two sizes nginx checks
+#       against it, once and for every route;
 #   (c) every route clears each client-address header of the role's default
 #       list and nothing adds one; no access log; the error log at crit;
 #   (d) the decoy is the fallback; a kit's own 404.html only when it has one;
@@ -45,6 +47,7 @@
     remnawave_nginx_worker_shutdown_timeout: "{{ _defaults.remnawave_nginx_worker_shutdown_timeout }}"
     remnawave_nginx_error_log_level: "{{ _defaults.remnawave_nginx_error_log_level }}"
     remnawave_nginx_loopback_sources: "{{ _defaults.remnawave_nginx_loopback_sources }}"
+    remnawave_nginx_relay_buffer_kb: "{{ _defaults.remnawave_nginx_relay_buffer_kb }}"
     _rendered: "{{ playbook_dir }}/.nginx.rendered.conf"
     nginx_openssl_version: "3.5.9"
     _http_routes: 2
@@ -133,6 +136,16 @@
               - _conf | regex_findall('[0-9]% 127\.0\.0\.[0-9]+;') | length == (remnawave_nginx_loopback_sources | int) - 1
               - "'* 127.0.0.' ~ remnawave_nginx_loopback_sources ~ ';' in _conf"
             success_msg: "nginx: path + subpaths per route, gRPC for h2c, {{ remnawave_nginx_loopback_sources }} loopback sources."
+
+        - name: Assert the relay buffer and the sizes nginx checks against it
+          assert:
+            that:
+              - "'    proxy_buffer_size 16k;' in _conf"
+              - "'    proxy_buffers 8 16k;' in _conf"
+              - "'    proxy_busy_buffers_size 32k;' in _conf"
+              - _conf | regex_findall('(?m)^\s*proxy_buffer_size ') | length == 1
+              - _conf.index('    proxy_buffer_size 16k;') < _conf.index('    server {')
+            success_msg: "nginx: 16k relay buffer for every route."
 
         # (c)
         - name: Assert members' addresses are removed on every route and nothing adds one

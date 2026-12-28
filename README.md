@@ -303,6 +303,7 @@ Switching a node from one to the other stops the old one (its open sessions drop
 
 - connections: 32 per MiB of RAM in all (about 1M on 32 GiB, half a million sessions), over one worker per vCPU with a quarter on top (`remnawave_nginx_max_connections` sets the total instead);
 - each session reaches Xray from one of `remnawave_nginx_loopback_sources` loopback addresses (64): from a single address the host's ephemeral port range caps one inbound at about 49k sessions whatever the machine has;
+- nginx moves `remnawave_nginx_relay_buffer_kb` (16 KiB) at a time between the edge and Xray, a full TLS record: with nginx's own default of 4 KiB a WebSocket download costs about twice the nginx CPU a GB (loopback test). A session can hold two such buffers;
 - the kernel (`remnawave_front_kernel_tuning`, one drop-in `remnawave_front_sysctl_file` that only ever raises): listen and device backlogs, TIME_WAIT and orphan sockets, `tcp_mem` as shares of RAM (`remnawave_front_tcp_mem_percent`, 12.5/18.75/25 %) and the connection-tracking table (`remnawave_front_conntrack_per_mb`, 64 per MiB).
 
 **Certificate and key exchange.** An ECDSA P-384 key (`remnawave_nginx_acme_key`, named in the configuration, not left to the module's default of P-256). Key exchange offers hybrid `X25519MLKEM768` first, then X25519, P-384 and P-521, and no P-256 (`remnawave_nginx_ecdh_curve`); this follows the NSA's December 2026 advisory (P-384 or stronger as the classical fallback). Caddy, where it runs, gets the same (`key_type p384` and the same curves). The ACME module answers HTTP-01 on port 80, keeps its account and certificates in `remnawave_nginx_acme_state_dir` (0700) and renews by itself. The applied report's `certificateReady` is whether the port serves a certificate for the origin name, looked for for up to a minute after a start.
@@ -456,6 +457,7 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `remnawave_caddy_purge`               | `true`                 | Remove Caddy entirely where it is not the front server                    |
 | `remnawave_nginx_max_connections`     | 32 per MiB of RAM      | Connections nginx can hold in all                                         |
 | `remnawave_nginx_loopback_sources`    | `64`                   | Loopback addresses nginx reaches Xray from                                |
+| `remnawave_nginx_relay_buffer_kb`     | `16`                   | KiB nginx moves at a time between the edge and Xray (4 to 64)             |
 | `remnawave_nginx_stream_timeout`      | `1h`                   | How long a proxied stream may stay silent                                 |
 | `remnawave_nginx_worker_shutdown_timeout` | `10m`              | How long old workers keep sessions after a reload or upgrade              |
 | `remnawave_nginx_error_log_level`     | `crit`                 | Lower levels write client addresses                                       |

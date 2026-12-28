@@ -61,6 +61,14 @@ http {
     tcp_nopush on;
     keepalive_timeout 65s;
 
+    # What nginx moves at a time between the edge and Xray. An upgraded
+    # WebSocket uses proxy_buffer_size in both directions; the other two follow
+    # because nginx refuses a buffer size they do not fit.
+{% set _relay_kb = remnawave_nginx_relay_buffer_kb | int %}
+    proxy_buffer_size {{ _relay_kb }}k;
+    proxy_buffers 8 {{ _relay_kb }}k;
+    proxy_busy_buffers_size {{ _relay_kb * 2 }}k;
+
     # The ACME module looks the directory up at runtime.
     resolver {{ nginx_resolvers | join(' ') }} valid=300s{{ '' if nginx_ipv6 else ' ipv6=off' }};
     resolver_timeout 10s;
