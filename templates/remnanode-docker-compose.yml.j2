@@ -21,8 +21,8 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    cap_add:
-      - NET_ADMIN
+    # No added capability: do not add NET_ADMIN. The node software's
+    # online-address list depends on it (README "Members' addresses").
     ulimits:
       nofile:
         soft: 1048576

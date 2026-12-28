@@ -3,7 +3,8 @@
 #
 # Render test for templates/remnanode-docker-compose.yml.j2: the node port,
 # the UNQUOTED secret (compose list-env keeps quotes literally), nftables
-# logging pinned off, the log mount.
+# logging pinned off, the log mount, no added capability
+# (README "Members' addresses").
 #
 # Run: ansible-playbook tests/test_compose_render.yml
 - hosts: localhost
@@ -38,7 +39,10 @@
               - "'- NFTABLES_LOGGING=false' in _compose"
               - "'/var/log/remnanode:/var/log/remnanode' in _compose"
               - "'network_mode: host' in _compose"
-            success_msg: "compose: port, unquoted secret, nftables logging off, log mount."
+              # Parsed, not searched: the template's comment names NET_ADMIN.
+              - "(_compose | from_yaml).services.remnanode.cap_add is not defined"
+              - "(_compose | from_yaml).services.remnanode.privileged is not defined"
+            success_msg: "compose: port, unquoted secret, nftables logging off, log mount, no added capability."
       always:
         - name: Clean up
           file:
