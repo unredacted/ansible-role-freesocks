@@ -377,6 +377,13 @@ remnawave_nginx_max_connections: ""
 # Loopback addresses nginx connects to Xray from (127.0.0.1 .. 127.0.0.N): each
 # adds a full ephemeral port range of sessions per inbound.
 remnawave_nginx_loopback_sources: 64
+# KiB nginx moves at a time between the edge and Xray (4 to 64). nginx's own
+# default is one memory page (4 KiB), and an upgraded WebSocket never gets more
+# than one such buffer each way, so a download costs a read, a TLS record and a
+# write for every 4 KiB. 16 KiB is a full TLS record: about half the CPU a GB
+# in a loopback test, and 32 did no better. A session can hold two of them; an
+# idle one touches little of it (about 7 KiB more than with 4).
+remnawave_nginx_relay_buffer_kb: 16
 # The listen queue of each listener (the kernel caps it at net.core.somaxconn,
 # which remnawave_front_kernel_tuning raises to match).
 remnawave_nginx_backlog: 65535
