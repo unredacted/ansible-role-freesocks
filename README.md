@@ -514,17 +514,22 @@ The one-line installer's part: `test_enroll.yml` runs the enrollment against the
 - structurally: only a kept token renews, in deploy and update, after the enrollment and before any other FCP call, and the new token is written before it is used;
 - the output of a renewal at `-vvv` holding neither token.
 
-`test_release_layout.yml` builds the release tarball without its collections and checks it against the contract (`scripts/check-release.py`), and that two builds are the same bytes.
+`test_release_layout.yml` builds the release tarball without its collections and checks it against the contract (`scripts/check-release.py`), and that two builds are the same bytes. Its `tests/release_collections.py` checks, against repositories it makes itself, that a collection is built from its pinned commit and that a changed, missing or added file is refused.
 
 Debian's own ansible-core: CI's `debian` job runs the whole suite on Debian 12 (ansible-core 2.14) and 13 (2.19) with the collections from the release tarball, then the tarball's `local-run.yml` the way the installer runs it (`tests/release_smoke.sh`). Locally, in a container:
 
 ```sh
-docker run --rm -v "$PWD:/src:ro" debian:bookworm bash -c 'apt-get update -q && apt-get install -y -q --no-install-recommends ansible-core python3-requests git >/dev/null && cp -a /src /w && cd /w && ansible-galaxy collection install -p /tmp/c "community.docker:==3.13.10" && ANSIBLE_COLLECTIONS_PATH=/tmp/c tests/run.sh'
+docker run --rm -v "$PWD:/src:ro" debian:bookworm bash -c 'apt-get update -q && apt-get install -y -q --no-install-recommends ansible-core python3-requests git >/dev/null && cp -a /src /w && cd /w && git config --global --add safe.directory /w && python3 scripts/build-release.py 2.0.0 --out /tmp/r && tar -xzf /tmp/r/*.tar.gz -C /tmp/r && ANSIBLE_COLLECTIONS_PATH=/tmp/r/ansible-role-freesocks-2.0.0/collections tests/run.sh'
 ```
 
 ## Releases
 
-A release is what the one-line installer downloads: `ansible-role-freesocks-<version>.tar.gz` on the GitHub release `v<version>` (`v2.x.y`), with `ansible-role-freesocks-<version>.tar.gz.sha256` beside it. The tarball has one top directory, `ansible-role-freesocks-<version>/`: the role, `local-run.yml` at its root, `RELEASE.json` (version, commit, collections), and the collections the role needs under `collections/` (community.docker 3.x, the line that still runs on ansible-core 2.14), each pinned by version and SHA-256 in `release/collections.json`. Nothing is fetched from Galaxy at run time.
+A release is what the one-line installer downloads: `ansible-role-freesocks-<version>.tar.gz` on the GitHub release `v<version>` (`v2.x.y`), with `ansible-role-freesocks-<version>.tar.gz.sha256` beside it. The tarball has one top directory, `ansible-role-freesocks-<version>/`: the role, `local-run.yml` at its root, `RELEASE.json` (version, commit, collections), and the collections the role needs under `collections/` (community.docker 3.x, the line that still runs on ansible-core 2.14), each built from its GitHub repository at the commit `release/collections.json` pins. Neither the build nor a run on a node downloads anything from Galaxy.
+
+`release/manifests/<name>.json` is each collection's `MANIFEST.json`. It holds the SHA-256 of the collection's file list, `FILES.json`, which holds the SHA-256 of every file. The build makes the file list again from the commit, and `scripts/check-release.py` checks the tarball the same way, so a changed, missing or added file stops both. To move a collection to a new version:
+1. In `release/collections.json`, set `version`, the full `commit` id of the version's tag, and `leave_out` (the files its `galaxy.yml` lists under `build_ignore`, and `galaxy.yml` itself).
+2. In its `release/manifests/` file, set `version` and anything else that changed in `galaxy.yml`.
+3. Read the changes between the two commits, then run the build. It stops and prints the new file list's SHA-256: put that in `file_manifest_file.chksum_sha256` and build again.
 
 Pushing a tag `v2.x.y` runs `.github/workflows/release.yml`: it builds the tarball, checks it (`scripts/check-release.py`) and that a second build is the same bytes, runs the tarball's `local-run.yml` on Debian 12 and 13 (`tests/release_smoke.sh`), then publishes the release. FCP pins the version and the SHA-256 (`src/shared/nodeRoleRelease.ts`); nothing else in FCP names a version.
 
