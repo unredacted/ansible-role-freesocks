@@ -33,9 +33,5 @@ services:
       # No-log posture: never emit nftables kernel log lines (client IPs) from
       # the node's plugin firewall table (node 3.x defaults this to true).
       - NFTABLES_LOGGING={{ 'true' if remnawave_node_nftables_logging | bool else 'false' }}
-{% if remnawave_node_xray_threads | default('') | string | length > 0 %}
-      # How many CPUs' worth of Go code Xray runs at once (remnawave_node_xray_threads).
-      - GOMAXPROCS={{ remnawave_node_xray_threads }}
-{% endif %}
     volumes:
       - {{ remnawave_log_dir }}:/var/log/remnanode

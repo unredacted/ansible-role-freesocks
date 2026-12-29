@@ -1,14 +1,4 @@
-"""nginx's workers, connection count and file limit (tasks/setup/nginx.yml).
-
-  nginx_sizing(workers, vcpus, memtotal_mb, max_connections)
-      {processes, connections}: `worker_processes` (`auto`, one per vCPU,
-      unless `workers` names a number) and each worker's connections: the
-      total (max_connections, or 32 per MiB of RAM) over the workers with a
-      quarter on top, at least 16384. With fewer workers than vCPUs and no
-      max_connections, a worker keeps the share it has at one per vCPU, so
-      nginx holds fewer connections in all: a larger share would raise the
-      file limit in the unit drop-in, and that RESTARTS nginx and drops every
-      open session, where a new worker count alone is a reload.
+"""nginx's per-worker connection count and file limit (tasks/setup/nginx.yml).
 
   nginx_limits(connections, nr_open, dropin_text, tolerance=0.02)
       {connections, nofile}: the worker connections sized from the machine
@@ -30,19 +20,6 @@ _HEADROOM = 4096
 _LIMIT = re.compile(r"(?m)^LimitNOFILE=([0-9]+)\s*$")
 
 
-def nginx_sizing(workers, vcpus, memtotal_mb, max_connections=""):
-    cpus = max(int(vcpus or 1), 1)
-    asked = str(workers if workers is not None else "").strip()
-    total = str(max_connections if max_connections is not None else "").strip()
-    count = int(asked) if asked else cpus
-    if total:
-        share = int(total) * 1.25 / count
-    else:
-        share = int(memtotal_mb) * 32 * 1.25 / max(count, cpus)
-    return {"processes": str(count) if asked else "auto",
-            "connections": max(16384, int(math.ceil(share)))}
-
-
 def nginx_limits(connections, nr_open, dropin_text, tolerance=0.02):
     conns = int(connections)
     cap = int(nr_open) if str(nr_open or "").strip() else 1048576
@@ -57,4 +34,4 @@ def nginx_limits(connections, nr_open, dropin_text, tolerance=0.02):
 
 class FilterModule(object):
     def filters(self):
-        return {"nginx_limits": nginx_limits, "nginx_sizing": nginx_sizing}
+        return {"nginx_limits": nginx_limits}

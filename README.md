@@ -304,17 +304,9 @@ Switching a node from one to the other stops the old one (its open sessions drop
 **Sized for growth (nginx).** Every limit follows the machine, so more RAM or vCPUs raise them on the next run:
 
 - connections: 32 per MiB of RAM in all (about 1M on 32 GiB, half a million sessions), over one worker per vCPU with a quarter on top (`remnawave_nginx_max_connections` sets the total instead);
-- workers: one per vCPU, or `remnawave_nginx_workers`; see [Capping nginx and Xray](#capping-nginx-and-xray);
 - each session reaches Xray from one of `remnawave_nginx_loopback_sources` loopback addresses (64): from a single address the host's ephemeral port range caps one inbound at about 49k sessions whatever the machine has;
 - nginx moves `remnawave_nginx_relay_buffer_kb` (16 KiB) at a time between the edge and Xray, a full TLS record: with nginx's own default of 4 KiB a WebSocket download costs about twice the nginx CPU a GB (loopback test). A session can hold two such buffers;
 - the kernel (`remnawave_front_kernel_tuning`, one drop-in `remnawave_front_sysctl_file` that only ever raises): listen and device backlogs, TIME_WAIT and orphan sockets, `tcp_mem` as shares of RAM (`remnawave_front_tcp_mem_percent`, 12.5/18.75/25 %) and the connection-tracking table (`remnawave_front_conntrack_per_mb`, 64 per MiB).
-
-### Capping nginx and Xray
-
-Fewer nginx workers and Xray threads carry the same traffic for a little less CPU: on a 4-vCPU test node, half of each took about 8 % off nginx and 10 % off Xray per small relayed message, and nothing off opening a session (TLS and the WebSocket upgrade). Both settings are ceilings too: past them members wait while CPUs sit idle, so both are off by default. Measure the busiest hour first, one process at a time (`pidstat -u -C nginx 60`, `pidstat -u -C rw-core 60`), and keep each ceiling at least twice what you read.
-
-- `remnawave_nginx_workers`: nginx's worker processes, one CPU each at most. A worker keeps the connection share it has at one per vCPU, so half the workers hold half the connections in all, and the change is a **reload**: open sessions stay on the old workers for up to `remnawave_nginx_worker_shutdown_timeout`, whose memory is needed on top meanwhile. The role also sets `net.ipv4.tcp_migrate_req = 1` first (with `remnawave_front_kernel_tuning`), so connections waiting on a worker that goes away move to another instead of being reset. With `remnawave_nginx_max_connections` set, the total is kept and each worker's share grows instead, which raises the unit's file limit and **restarts** nginx.
-- `remnawave_node_xray_threads`: how many CPUs Xray may keep busy (`GOMAXPROCS`), its garbage collector included. Not below 8. A change **recreates the node container**, which drops its open sessions once.
 
 **Certificate and key exchange.** An ECDSA P-384 key (`remnawave_nginx_acme_key`, named in the configuration, not left to the module's default of P-256). Key exchange offers hybrid `X25519MLKEM768` first, then X25519, P-384 and P-521, and no P-256 (`remnawave_nginx_ecdh_curve`); this follows the NSA's December 2026 advisory (P-384 or stronger as the classical fallback). Caddy, where it runs, gets the same (`key_type p384` and the same curves). The ACME module answers HTTP-01 on port 80, keeps its account and certificates in `remnawave_nginx_acme_state_dir` (0700) and renews by itself. The applied report's `certificateReady` is whether the port serves a certificate for the origin name, looked for for up to a minute after a start.
 
@@ -454,7 +446,6 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `freesocks_warp_*`                    |                        | See [WARP egress](#warp-egress-freedom-nodes)                             |
 | `fcp_registration_retries` / `_delay` | `60` / `5`             | Polling the node's view                                                   |
 | `remnawave_node_image`                | `remnawave/node:3.4.6` | The node container                                                        |
-| `remnawave_node_xray_threads`         |                        | How many CPUs Xray may keep busy; empty: all. See [Capping nginx and Xray](#capping-nginx-and-xray) |
 | `remnawave_node_rotate_secret`        | `false`                | Write FCP's new node secret even though the node's own is still good (recreates the container) |
 | `remnawave_node_secret_min_days`      | `30`                   | The node's secret is replaced when its certificate has fewer days left    |
 | `remnawave_docker_hub_*`, `remnawave_node_image_pull_backoff` |  | See [Pulling the node image](#pulling-the-node-image)                 |
@@ -467,7 +458,6 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `remnawave_front_server`              | `nginx`                | `nginx` or `caddy`; see [Front server](#front-server-caddy-or-nginx)       |
 | `remnawave_caddy_purge`               | `true`                 | Remove Caddy entirely where it is not the front server                    |
 | `remnawave_nginx_max_connections`     | 32 per MiB of RAM      | Connections nginx can hold in all                                         |
-| `remnawave_nginx_workers`             |                        | nginx worker processes; empty: one per vCPU. See [Capping nginx and Xray](#capping-nginx-and-xray) |
 | `remnawave_nginx_loopback_sources`    | `64`                   | Loopback addresses nginx reaches Xray from                                |
 | `remnawave_nginx_relay_buffer_kb`     | `16`                   | KiB nginx moves at a time between the edge and Xray (4 to 64)             |
 | `remnawave_nginx_stream_timeout`      | `1h`                   | How long a proxied stream may stay silent                                 |

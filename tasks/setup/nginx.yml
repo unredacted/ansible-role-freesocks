@@ -83,24 +83,18 @@
 
 # Sized from the machine, so a node given more RAM or vCPUs takes more on the
 # next run: the total from RAM (or remnawave_nginx_max_connections), split
-# over one worker per vCPU (or remnawave_nginx_workers) with a quarter on top
-# (reuseport spreads new connections evenly, not perfectly), at least 16384 a
-# worker (filter_plugins/nginx_limits.py). Each worker may open that many files
-# plus some for the decoy, within the kernel's cap.
-- name: Assert the worker count is usable
-  assert:
-    that:
-      - remnawave_nginx_workers | string is match('^([1-9][0-9]{0,2})?$')
-    fail_msg: "remnawave_nginx_workers must be empty (one worker per vCPU) or a whole number from 1 to 999"
-
+# over one worker per vCPU with a quarter on top (reuseport spreads new
+# connections evenly, not perfectly), at least 16384 a worker. Each worker
+# may open that many files plus some for the decoy, within the kernel's cap.
 - name: Size the workers
   vars:
-    _sizing: >-
-      {{ remnawave_nginx_workers
-         | nginx_sizing(ansible_processor_vcpus | default(1), ansible_memtotal_mb, remnawave_nginx_max_connections) }}
+    _total: >-
+      {{ (remnawave_nginx_max_connections | int)
+         if (remnawave_nginx_max_connections | string | length > 0)
+         else (ansible_memtotal_mb | int) * 32 }}
+    _workers: "{{ [ansible_processor_vcpus | default(1) | int, 1] | max }}"
   set_fact:
-    nginx_worker_processes: "{{ _sizing.processes }}"
-    nginx_worker_connections: "{{ _sizing.connections }}"
+    nginx_worker_connections: "{{ [16384, ((_total | int) * 1.25 / (_workers | int)) | round(0, 'ceil') | int] | max }}"
 
 # The limit the role's drop-in holds now: kept while it is just above what the
 # sizing asks (filter_plugins/nginx_limits.py), since RAM as the kernel reports

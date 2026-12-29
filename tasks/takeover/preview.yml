@@ -201,9 +201,9 @@
 - name: Size nginx's workers as the real run would
   set_fact:
     _preview_nginx_conns: >-
-      {{ (remnawave_nginx_workers
-          | nginx_sizing(ansible_processor_vcpus | default(1), ansible_memtotal_mb | default(1024),
-                         remnawave_nginx_max_connections)).connections }}
+      {{ [16384, ((((remnawave_nginx_max_connections | int) if (remnawave_nginx_max_connections | string | length > 0)
+                    else (ansible_memtotal_mb | default(1024) | int) * 32) * 1.25)
+                  / ([ansible_processor_vcpus | default(1) | int, 1] | max)) | round(0, 'ceil') | int] | max }}
   when: _takeover_front_running == 'nginx'
 
 - name: Render the drop-in the real run would write

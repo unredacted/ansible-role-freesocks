@@ -248,13 +248,6 @@ node_sysctl_previous_file: "/etc/sysctl.d/60-freesocks-node.previous"
 # automatic rollback, so move one node at a time and watch it come back).
 remnawave_node_image: "remnawave/node:3.4.6"
 remnawave_node_install_dir: "/opt/remnanode"
-# How many CPUs Xray may keep busy at once (Go's GOMAXPROCS). Empty: all of
-# them. Half makes Xray relay for a little less CPU (its threads look for work
-# less) and does nothing for new sessions, but it is a ceiling too: past it
-# members wait while CPUs sit idle. Set it only where Xray's own peak is
-# measured and well below it, and not below 8. A change recreates the
-# container, which drops its open sessions once.
-remnawave_node_xray_threads: ""
 remnawave_log_dir: "/var/log/remnanode"
 # The 3.x node's nftables plugins log client IPs by default: kept OFF (no-log posture).
 remnawave_node_nftables_logging: false
@@ -387,20 +380,9 @@ remnawave_nginx_resolvers: []
 # How many connections nginx can hold in all (each session holds two: the
 # edge's and the loopback one to Xray). Empty: 32 per MiB of the machine's RAM
 # (about 1M on 32 GiB, half a million sessions), so more RAM raises it on the
-# next run. Each worker (one per vCPU, or remnawave_nginx_workers) gets its
-# share plus a quarter, at least 16384; nginx sets each slot up at start, about
-# 0.5 KiB a slot.
+# next run. Each worker (one per vCPU) gets its share plus a quarter, at least
+# 16384; nginx sets each slot up at start, about 0.5 KiB a slot.
 remnawave_nginx_max_connections: ""
-# How many worker processes nginx runs. Empty: one per vCPU. Fewer relay
-# for a little less CPU (each wakes up for more work), new sessions cost the
-# same, but a worker uses one CPU at most, so this is also nginx's ceiling:
-# set it only where nginx's own peak is measured, to at least twice that peak
-# in CPUs. A worker keeps the connections it has at one per vCPU, so half the workers hold
-# half the connections and the change is a reload; with
-# remnawave_nginx_max_connections set the total stays and the workers' share
-# grows, which RESTARTS nginx. For up to remnawave_nginx_worker_shutdown_timeout
-# after the reload the old workers run beside the new ones: leave memory for it.
-remnawave_nginx_workers: ""
 # Loopback addresses nginx connects to Xray from (127.0.0.1 .. 127.0.0.N): each
 # adds a full ephemeral port range of sessions per inbound.
 remnawave_nginx_loopback_sources: 64
