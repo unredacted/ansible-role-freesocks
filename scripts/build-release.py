@@ -12,17 +12,23 @@ Writes, in --out (default dist/):
 The tarball has ONE top directory, ansible-role-freesocks-<version>/, holding
 the role as committed (tests, CI and release tooling left out), local-run.yml
 at its root, RELEASE.json (version, commit, collections), and every collection
-the role needs under collections/ansible_collections/, each the Galaxy
-artifact pinned in release/collections.json by version AND SHA-256 (nothing is
-fetched at run time, and a changed artifact stops the build).
+the role needs under collections/ansible_collections/ (nothing is fetched at
+run time).
+
+A collection is built from its source repository at the commit
+release/collections.json pins, not downloaded from Galaxy. A Galaxy artifact is
+the repository's files plus two generated ones: FILES.json, with the SHA-256 of
+every file, and MANIFEST.json, with the SHA-256 of FILES.json. The MANIFEST.json
+is committed here (release/manifests/<name>.json) and FILES.json is made again
+from the commit's files, so one changed, missing or added file stops the build.
 
 The same commit and lock build the same bytes on any machine: entries are
 sorted, owned by 0:0, dated at the commit's time, with normalized modes, and
 gzip carries no name or time. That is what lets anyone check a published
 tarball against its tag.
 
---collections-cache DIR reads (and stores) the Galaxy artifacts there, so a
-second build needs no network. --skip-collections leaves collections/ out (the
+--collections-cache DIR keeps the fetched commits there (one bare repository
+each), so a second build needs no network. --skip-collections leaves collections/ out (the
 offline layout test only; never for a release). --allow-dirty builds from a
 working tree with uncommitted changes (never for a release).
 """
@@ -38,7 +44,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import urllib.request
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = "ansible-role-freesocks"
@@ -46,7 +52,7 @@ VERSION_RE = re.compile(r"^2\.[0-9]+\.[0-9]+$")
 # Tracked paths that are not part of a release.
 EXCLUDE_PREFIXES = ("tests/", ".github/", "scripts/", "release/")
 EXCLUDE_FILES = {".gitignore", ".gitattributes"}
-GALAXY = "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/artifacts/"
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def die(msg):
@@ -75,73 +81,113 @@ def role_files():
     return sorted(out)
 
 
-def download(url):
-    """The bytes at url, over HTTPS only. curl when there is one (it falls back
-    from a broken IPv6 route at once, where urllib waits out each address)."""
-    if shutil.which("curl"):
-        return subprocess.check_output(
-            ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "120", url])
-    req = urllib.request.Request(url, headers={"User-Agent": "release-build/1"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read()
-
-
 def fetch(coll, cache):
-    ns, name = coll["name"].split(".", 1)
-    artifact = "%s-%s-%s.tar.gz" % (ns, name, coll["version"])
-    data = None
-    cached = os.path.join(cache, artifact) if cache else None
-    if cached and os.path.exists(cached):
-        with open(cached, "rb") as f:
-            data = f.read()
-    if data is None:
-        data = download(GALAXY + artifact)
-    got = hashlib.sha256(data).hexdigest()
-    if got != coll["sha256"]:
-        die("%s: SHA-256 %s, release/collections.json pins %s" % (artifact, got, coll["sha256"]))
-    if cached and not os.path.exists(cached):
-        os.makedirs(cache, exist_ok=True)
-        with open(cached, "wb") as f:
-            f.write(data)
-    return data
+    """A bare repository holding the commit the lock pins. git checks what it
+    receives against the commit id, so only a full id is accepted: a tag or a
+    branch can be moved."""
+    if not COMMIT_RE.match(coll["commit"]):
+        die("%s: %r is not a full commit id" % (coll["name"], coll["commit"]))
+    repo = os.path.join(cache, coll["name"] + ".git")
+    have = ["git", "-C", repo, "cat-file", "-e", coll["commit"] + "^{commit}"]
+    if os.path.isdir(repo) and subprocess.run(have, stderr=subprocess.DEVNULL).returncode == 0:
+        return repo
+    if not coll["repository"].startswith("https://"):
+        die("%s: its repository is not an https:// address" % coll["name"])
+    os.makedirs(cache, exist_ok=True)
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    for cmd in (["init", "-q", "--bare", repo],
+                ["-C", repo, "fetch", "-q", "--depth", "1", "--no-tags", coll["repository"], coll["commit"]]):
+        if subprocess.run(["git"] + cmd, env=env).returncode != 0:
+            die("%s: could not fetch commit %s from %s" % (coll["name"], coll["commit"], coll["repository"]))
+    return repo
 
 
-def _safe(coll, name):
-    p = os.path.normpath(name)
-    if p in (".", "") or p.startswith(("/", "..")) or "/../" in "/" + p + "/":
-        die("%s: unsafe path %r in its artifact" % (coll["name"], name))
-    return p
+def source_files(coll, repo):
+    """({path: (bytes, executable)}, the paths that are links) of the pinned
+    commit, as git stores them (no checkout, so no filter or line-ending setting
+    applies). A symlink becomes a copy of the file it points to: a release holds
+    plain files only."""
+    def cat(*args):
+        return subprocess.check_output(["git", "-C", repo] + list(args))
 
-
-def collection_members(coll, data):
-    """(path inside the release, bytes or None for a dir, executable) from its
-    artifact. A symlink inside the collection (its LICENSES carry some) becomes
-    a copy of the file it points to: a release holds plain files only."""
-    ns, name = coll["name"].split(".", 1)
-    base = "collections/ansible_collections/%s/%s" % (ns, name)
-    out, links, contents = [], [], {}
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
-        for m in t.getmembers():
-            p = _safe(coll, m.name)
-            if m.isdir():
-                out.append((base + "/" + p, None, False))
-            elif m.isfile():
-                contents[p] = (t.extractfile(m).read(), bool(m.mode & 0o111))
-            elif m.issym():
-                links.append((p, _safe(coll, os.path.join(os.path.dirname(p), m.linkname))))
-            else:
-                die("%s: %r is neither a file, a directory nor a link" % (coll["name"], m.name))
-    for p, target in links:
-        seen = {p}
-        while target not in contents and target in dict(links) and target not in seen:
+    files, links = {}, {}
+    for entry in cat("ls-tree", "-r", "-z", coll["commit"]).decode().split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, _, blob = meta.split(" ")
+        if path in coll["leave_out"]:
+            continue
+        if mode in ("100644", "100755"):
+            files[path] = (cat("cat-file", "blob", blob), mode == "100755")
+        elif mode == "120000":
+            target = cat("cat-file", "blob", blob).decode()
+            links[path] = os.path.normpath(os.path.join(os.path.dirname(path), target))
+        else:
+            die("%s: %r is neither a file nor a link (mode %s)" % (coll["name"], path, mode))
+    for path, target in links.items():
+        seen = {path}
+        while target in links and target not in seen:
             seen.add(target)
-            target = dict(links)[target]
-        if target not in contents:
-            die("%s: link %r points outside its files" % (coll["name"], p))
-        contents[p] = contents[target]
-    for p, (body, exe) in contents.items():
-        out.append((base + "/" + p, body, exe))
-    return out
+            target = links[target]
+        if target not in files or target in links:
+            die("%s: link %r points outside its files" % (coll["name"], path))
+        files[path] = files[target]
+    return files, set(links)
+
+
+def file_list(files, links):
+    """FILES.json for these files, in the order the collections' own published
+    artifacts have: in each directory the links, the directories, then the
+    files, each by name. So the result is the published file, byte for byte."""
+    tree = {}
+    for path in files:
+        node = tree
+        parts = path.split("/")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = path
+
+    def entry(name, digest):
+        return {"name": name, "ftype": "file" if digest else "dir",
+                "chksum_type": "sha256" if digest else None, "chksum_sha256": digest, "format": 1}
+
+    out = [entry(".", None)]
+
+    def walk(node, prefix):
+        def rank(name):
+            return (0 if node[name] in links else 2) if isinstance(node[name], str) else 1
+
+        for name in sorted(node, key=lambda n: (rank(n), n)):
+            if isinstance(node[name], dict):
+                out.append(entry(prefix + name, None))
+                walk(node[name], prefix + name + "/")
+            else:
+                out.append(entry(prefix + name, hashlib.sha256(files[node[name]][0]).hexdigest()))
+
+    walk(tree, "")
+    return json.dumps({"files": out, "format": 1}, indent=1).encode()
+
+
+def collection_members(coll, manifest, repo):
+    """(path inside the release, bytes, executable) of one collection, checked
+    against its committed MANIFEST.json."""
+    ns, name = coll["name"].split(".", 1)
+    info = json.loads(manifest)
+    got = [info["collection_info"][k] for k in ("namespace", "name", "version")]
+    if got != [ns, name, coll["version"]]:
+        die("%s: its manifest is for %s.%s %s, release/collections.json pins %s"
+            % (coll["name"], got[0], got[1], got[2], coll["version"]))
+    files, links = source_files(coll, repo)
+    listing = file_list(files, links)
+    digest = hashlib.sha256(listing).hexdigest()
+    if digest != info["file_manifest_file"]["chksum_sha256"]:
+        die("%s: the files of commit %s are not the ones its manifest lists (FILES.json SHA-256 %s, expected %s)"
+            % (coll["name"], coll["commit"], digest, info["file_manifest_file"]["chksum_sha256"]))
+    files["FILES.json"] = (listing, False)
+    files["MANIFEST.json"] = (manifest, False)
+    base = "collections/ansible_collections/%s/%s/" % (ns, name)
+    return [(base + path, body, exe) for path, (body, exe) in files.items()]
 
 
 def add(tar, path, data, mtime, executable=False):
@@ -195,13 +241,13 @@ def main():
 
     vendored = []
     if not a.skip_collections:
-        for coll in lock:
-            for path, data, exe in collection_members(coll, fetch(coll, a.collections_cache)):
-                if data is None:
-                    entries.setdefault(top + "/" + path, (None, False))
-                else:
+        with tempfile.TemporaryDirectory() as scratch:
+            for coll in lock:
+                with open(os.path.join(ROOT, "release", "manifests", coll["name"] + ".json"), "rb") as f:
+                    manifest = f.read()
+                for path, data, exe in collection_members(coll, manifest, fetch(coll, a.collections_cache or scratch)):
                     put(top + "/" + path, data, exe)
-            vendored.append({"name": coll["name"], "version": coll["version"], "sha256": coll["sha256"]})
+                vendored.append({k: coll[k] for k in ("name", "version", "repository", "commit")})
 
     release = {"name": NAME, "version": a.version, "commit": commit, "collections": vendored}
     put(top + "/RELEASE.json", (json.dumps(release, indent=2, sort_keys=True) + "\n").encode())

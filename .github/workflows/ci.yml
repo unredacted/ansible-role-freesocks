@@ -70,10 +70,12 @@ jobs:
         run: pipx install 'ansible-core~=2.21.2'
       # The image pull test runs community.docker's modules, which need
       # requests in the Python that runs Ansible.
-      - name: Install the role's collections
+      # community.docker is already on the runner image. --offline checks that
+      # it satisfies requirements.yml and never downloads it from Galaxy.
+      - name: Check the role's collections
         run: |
           pipx inject ansible-core requests
-          ansible-galaxy collection install -r requirements.yml
+          ansible-galaxy collection install --offline -r requirements.yml
       # So the Caddyfile render test validates and adapts it too: from the apt
       # repository the role installs Caddy from on a node.
       - name: Install Caddy
