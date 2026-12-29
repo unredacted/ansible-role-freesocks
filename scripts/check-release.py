@@ -20,8 +20,9 @@ So this checks:
   - the role itself there (tasks/main.yml, defaults/main.yml, meta/main.yml,
     the enrollment tasks and their filter), RELEASE.json naming the version;
   - collections/ansible_collections/<ns>/<name>/MANIFEST.json for every
-    collection release/collections.json pins, at that version, and the
-    collections RELEASE.json lists are exactly those;
+    collection release/collections.json pins, the one committed in
+    release/manifests/, with exactly the files it lists, unchanged; and the
+    collections RELEASE.json lists are exactly those pinned;
   - nothing of the repository's tests, CI or release tooling.
 Prints one line per problem and exits 1 when there is any.
 """
@@ -145,11 +146,27 @@ def main():
             if mf not in files:
                 bad("%s is not vendored (%s missing)" % (coll["name"], mf))
                 continue
-            got = json.loads(files[mf]).get("collection_info", {}).get("version")
+            with open(os.path.join(ROOT, "release", "manifests", coll["name"] + ".json"), "rb") as f:
+                if files[mf] != f.read():
+                    bad("%s: its MANIFEST.json is not the one in release/manifests/" % coll["name"])
+            manifest = json.loads(files[mf])
+            got = manifest.get("collection_info", {}).get("version")
             if got != coll["version"]:
                 bad("%s is vendored at %s, release/collections.json pins %s" % (coll["name"], got, coll["version"]))
-        want = sorted((c["name"], c["version"], c["sha256"]) for c in lock)
-        listed = sorted((c.get("name"), c.get("version"), c.get("sha256")) for c in release.get("collections", []))
+            base = mf[:-len("MANIFEST.json")]
+            listing = files.get(base + "FILES.json", b"")
+            if hashlib.sha256(listing).hexdigest() != manifest.get("file_manifest_file", {}).get("chksum_sha256"):
+                bad("%s: its FILES.json is not the one its MANIFEST.json names" % coll["name"])
+                continue
+            listed = {e["name"]: e["chksum_sha256"] for e in json.loads(listing)["files"] if e["ftype"] == "file"}
+            there = {r[len(base):]: hashlib.sha256(files[r]).hexdigest() for r in files
+                     if r.startswith(base) and r[len(base):] not in ("MANIFEST.json", "FILES.json")}
+            wrong = sorted(n for n in set(listed) | set(there) if listed.get(n) != there.get(n))
+            if wrong:
+                bad("%s: %d file(s) differ from its FILES.json, first %s" % (coll["name"], len(wrong), wrong[0]))
+        keys = ("name", "version", "repository", "commit")
+        want = sorted(tuple(c[k] for k in keys) for c in lock)
+        listed = sorted(tuple(str(c.get(k)) for k in keys) for c in release.get("collections", []))
         if listed != want:
             bad("RELEASE.json lists collections %s, release/collections.json pins %s" % (listed, want))
         roots = {r.split("/")[2] + "." + r.split("/")[3] for r in files

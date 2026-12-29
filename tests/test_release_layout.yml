@@ -13,7 +13,10 @@
 #       compared);
 #   (c) a version that is not 2.x.y is refused;
 #   (d) the checker catches a tarball that breaks the contract (two top
-#       directories, a missing local-run.yml, a wrong .sha256).
+#       directories, a missing local-run.yml, a wrong .sha256);
+#   (e) tests/release_collections.py: a collection is built from its pinned
+#       commit, and a commit or a tarball whose files are not the ones the
+#       committed manifest lists is refused.
 #
 # Run: ansible-playbook tests/test_release_layout.yml
 - hosts: localhost
@@ -135,6 +138,22 @@
               - _broken.results[1].stdout is search('local-run.yml is missing')
               - _broken.results[2].stdout is search('[.]sha256 says')
             success_msg: "(d) a second top directory, no local-run.yml and a wrong .sha256 are caught."
+
+        # (e) the collections, from repositories the script makes itself
+        - name: (e) collections are built from pinned commits
+          command:
+            argv: ["{{ _py }}", "{{ _root }}/tests/release_collections.py", "{{ _dir }}/collections"]
+          register: _coll
+          changed_when: false
+          failed_when: false
+
+        - name: (e) only the pinned files get in
+          assert:
+            that:
+              - _coll.rc == 0
+              - _coll.stdout is search('not https is refused')
+            fail_msg: "{{ _coll.stdout }} {{ _coll.stderr }}"
+            success_msg: "(e) built from the pinned commit; a changed, added or missing file is refused."
       always:
         - name: Remove the scratch directory
           file:
