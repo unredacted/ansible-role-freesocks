@@ -30,6 +30,7 @@
     nginx_listen_port: 443
     nginx_ipv6: true
     nginx_resolvers: ["127.0.0.53", "[2001:db8::53]"]
+    nginx_worker_processes: auto
     nginx_worker_connections: 40098
     nginx_worker_rlimit_nofile: 44194
     nginx_backlog: 65535
@@ -95,6 +96,7 @@
               - "'listen 80 default_server backlog=65535;' in _conf"
               - "'return 301 https://$host$request_uri;' in _conf"
               - "'resolver 127.0.0.53 [2001:db8::53] valid=300s;' in _conf"
+              - "'worker_processes auto;' in _conf"
               - "'worker_connections 40098;' in _conf"
               - "'worker_rlimit_nofile 44194;' in _conf"
               - "'pid /run/nginx.pid;' in _conf"

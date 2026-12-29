@@ -42,10 +42,17 @@
 #                      it, and connect() then burns kernel CPU while
 #                      handshakes stall. Off: the line leaves the drop-in and
 #                      the kernel keeps 1 until the next boot.
+#   node_tcp_syn_retries  (default 2) net.ipv4.tcp_syn_retries: how often an
+#                      outgoing connection that gets no answer asks again
+#                      before it fails (2: after 7 s). Xray tries a destination
+#                      five times and does not notice the member leaving, so
+#                      with the kernel's 6 a dead address holds a session for
+#                      about 80 s. Empty: the line leaves the drop-in and the
+#                      kernel keeps the value until the next boot.
 #
-# Nothing else in /etc/sysctl.d is touched. With all four off the drop-in is
-# removed; the buffer sizes and TIME_WAIT reuse stay as they are until the
-# next boot.
+# Nothing else in /etc/sysctl.d is touched. With all five off the drop-in is
+# removed; the buffer sizes, TIME_WAIT reuse and the retries stay as they are
+# until the next boot.
 
 - name: Set the role's sysctl paths
   set_fact:
@@ -77,6 +84,15 @@
     quiet: true
   when: node_udp_buffers | bool
 
+- name: Validate the connection retries
+  assert:
+    that:
+      - (node_tcp_syn_retries | string) is match('^[1-6]?$')
+    fail_msg: >-
+      node_tcp_syn_retries must be a whole number from 1 to 6 (the kernel's
+      default), or empty to leave the kernel's (got '{{ node_tcp_syn_retries }}')
+    quiet: true
+
 # The reads run with become too: sysctl lives in /usr/sbin, which a non-root
 # login's PATH may leave out.
 - name: Read the kernel's buffer limits
@@ -103,7 +119,9 @@
                    if (node_udp_buffers | bool) else {})
          | combine({'net.core.default_qdisc': 'fq', 'net.ipv4.tcp_congestion_control': 'bbr'}
                    if (node_tcp_bbr | bool) else {})
-         | combine({'net.ipv4.tcp_tw_reuse': 1} if (node_tcp_tw_reuse | bool) else {}) }}
+         | combine({'net.ipv4.tcp_tw_reuse': 1} if (node_tcp_tw_reuse | bool) else {})
+         | combine({'net.ipv4.tcp_syn_retries': node_tcp_syn_retries | int}
+                   if (node_tcp_syn_retries | string | length > 0) else {}) }}
 
 - name: Load the BBR module now
   command: modprobe tcp_bbr
@@ -263,7 +281,8 @@
   copy:
     content: |
       # Managed by ansible-role-freesocks: kernel settings for the node
-      # (node_quic_buffers, node_udp_buffers, node_tcp_bbr, node_tcp_tw_reuse).
+      # (node_quic_buffers, node_udp_buffers, node_tcp_bbr, node_tcp_tw_reuse,
+      # node_tcp_syn_retries).
       # Edits here are overwritten.
       {% for k, v in _sysctl_settings | dictsort %}
       {{ k }} = {{ v }}

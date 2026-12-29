@@ -1,0 +1,220 @@
+---
+# tests/test_node_cpu_ceilings.yml
+#
+# Offline test of the two CPU ceilings, remnawave_nginx_workers and
+# remnawave_node_xray_threads. Both are off by default: a node that sets
+# neither gets the files it had, so nothing reloads or restarts.
+#   (a) nginx's sizing (nginx_sizing): one worker per vCPU by default; fewer
+#       workers keep the connection share, and so the unit's file limit (a new
+#       one RESTARTS nginx); an explicit total is split over the workers;
+#   (b) nginx.conf carries the count, `auto` by default;
+#   (c) the compose file names GOMAXPROCS only when it is set, and only then
+#       does docker compose see a change (the container is recreated);
+#   (d) fewer workers turn on net.ipv4.tcp_migrate_req, the default does not,
+#       and a kernel without it is left alone;
+#   (e) structural: the kernel setting is in place before nginx reloads, the
+#       takeover preview sizes through the same filter, and a value that is not
+#       a whole number is refused.
+#
+# Run: ansible-playbook tests/test_node_cpu_ceilings.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _dir: "{{ playbook_dir }}/.cpu_ceilings"
+    _state: "{{ _dir }}/kernel.json"
+    _defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
+    _fcp_become: false
+    _front_conntrack_proc: "{{ _dir }}/no-conntrack"
+    remnawave_front_sysctl_file: "{{ _dir }}/61-freesocks-front.conf"
+    ansible_memtotal_mb: 32079
+    _kernel:
+      net.core.somaxconn: "4096"
+      net.ipv4.tcp_max_syn_backlog: "2048"
+      net.core.netdev_max_backlog: "1000"
+      net.ipv4.tcp_max_tw_buckets: "131072"
+      net.ipv4.tcp_max_orphans: "131072"
+      net.ipv4.tcp_mem: "382479 509973 764958"
+      net.ipv4.tcp_migrate_req: "0"
+    # The compose template's own values.
+    remnawave_node_image: "remnawave/node:3.4.6"
+    remnawave_node_port: 2222
+    remnawave_panel_secret_key: "c2VjcmV0LXBsYWNlaG9sZGVy"
+    remnawave_node_nftables_logging: false
+    remnawave_log_dir: "/var/log/remnanode"
+  environment:
+    PATH: "{{ playbook_dir }}/.cpu_ceilings/bin:{{ lookup('env', 'PATH') }}"
+    FAKE_SYSCTL_STATE: "{{ playbook_dir }}/.cpu_ceilings/kernel.json"
+  tasks:
+    - name: Load the role (for its filters)
+      import_role:
+        name: ansible-role-freesocks
+        tasks_from: main.yml
+      when: false
+
+    - name: (a) assert the sizing
+      assert:
+        that:
+          - _defaults.remnawave_nginx_workers == ''
+          - >-
+            ('' | nginx_sizing(32, 32079, '')) == {'processes': 'auto', 'connections': 40099}
+          - >-
+            (16 | nginx_sizing(32, 32079, '')) == {'processes': '16', 'connections': 40099}
+          - >-
+            ('16' | nginx_sizing(32, 32079, '')) == {'processes': '16', 'connections': 40099}
+          - (64 | nginx_sizing(32, 32079, '')).connections == 20050
+          - ('' | nginx_sizing(32, 32079, 1000000)).connections == 39063
+          - (16 | nginx_sizing(32, 32079, 1000000)).connections == 78125
+          - >-
+            (2 | nginx_sizing(4, 1024, '')) == {'processes': '2', 'connections': 16384}
+          # The file limit the drop-in holds stays as it is.
+          - ((16 | nginx_sizing(32, 32079, '')).connections | nginx_limits(1073741816, 'LimitNOFILE=44195')).nofile == 44195
+        success_msg: "fewer workers keep their share and the file limit."
+
+    - block:
+        - name: Prepare the fake kernel
+          file:
+            path: "{{ _dir }}/bin"
+            state: directory
+
+        - name: Put the fake sysctl on the PATH
+          file:
+            src: "{{ playbook_dir }}/fake_sysctl.py"
+            dest: "{{ _dir }}/bin/sysctl"
+            state: link
+
+        - name: Put a fake getconf on the PATH
+          copy:
+            content: "#!/bin/sh\necho 4096\n"
+            dest: "{{ _dir }}/bin/getconf"
+            mode: '0755'
+
+        # (b)
+        - name: (b) read the template's worker line
+          set_fact:
+            _worker_lines: >-
+              {{ lookup('file', playbook_dir ~ '/../templates/nginx/freesocks-nginx.conf.j2').splitlines()
+                 | select('match', '^worker_processes ') | list }}
+
+        - name: (b) assert the count comes from the sizing
+          assert:
+            that:
+              - _worker_lines | length == 1
+              - _worker_lines[0] is search('nginx_worker_processes')
+
+        # (c)
+        - name: (c) render the compose file
+          template:
+            src: "{{ playbook_dir }}/../templates/remnanode-docker-compose.yml.j2"
+            dest: "{{ _dir }}/compose-{{ item.name }}.yml"
+          vars:
+            remnawave_node_xray_threads: "{{ item.threads }}"
+          loop:
+            - {name: default, threads: "{{ _defaults.remnawave_node_xray_threads }}"}
+            - {name: half, threads: 16}
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: (c) read both
+          set_fact:
+            _off: "{{ lookup('file', _dir ~ '/compose-default.yml') }}"
+            _half: "{{ lookup('file', _dir ~ '/compose-half.yml') }}"
+
+        - name: (c) assert the ceiling is only there when it is set
+          assert:
+            that:
+              - "'GOMAXPROCS' not in _off"
+              - "'GOMAXPROCS=16' in (_half | from_yaml).services.remnanode.environment"
+              - ((_half | from_yaml).services.remnanode.environment | length) == ((_off | from_yaml).services.remnanode.environment | length) + 1
+              - (_half | fcp_compose_digest) != (_off | fcp_compose_digest)
+            success_msg: "no ceiling by default; one in the container's environment when it is set."
+
+        # (d)
+        - name: (d) the kernel's usual limits
+          copy:
+            content: "{{ _kernel | to_json }}"
+            dest: "{{ _state }}"
+
+        - name: (d) one worker per vCPU
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/front_sysctl.yml
+
+        - name: (d) assert the kernel setting is left alone
+          assert:
+            that:
+              - "'tcp_migrate_req' not in lookup('file', remnawave_front_sysctl_file)"
+              - (lookup('file', _state) | from_json)['net.ipv4.tcp_migrate_req'] == '0'
+
+        - name: (d) half the workers
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/front_sysctl.yml
+          vars:
+            remnawave_nginx_workers: 16
+
+        - name: (d) assert waiting connections move to another worker
+          assert:
+            that:
+              - "'net.ipv4.tcp_migrate_req = 1' in lookup('file', remnawave_front_sysctl_file)"
+              - (lookup('file', _state) | from_json)['net.ipv4.tcp_migrate_req'] == '1'
+            success_msg: "on before the reload that takes workers away."
+
+        - name: (d) half the workers, again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/front_sysctl.yml
+          vars:
+            remnawave_nginx_workers: 16
+
+        - name: (d) assert nothing applied again
+          assert:
+            that:
+              - lookup('file', _state ~ '.applied').splitlines() | length == 2
+
+        - name: (d) a kernel without the setting
+          copy:
+            content: "{{ _kernel | dict2items | rejectattr('key', 'equalto', 'net.ipv4.tcp_migrate_req') | items2dict | to_json }}"
+            dest: "{{ _state }}"
+
+        - name: (d) half the workers there
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/front_sysctl.yml
+          vars:
+            remnawave_nginx_workers: 16
+
+        - name: (d) assert the drop-in leaves it out
+          assert:
+            that:
+              - "'tcp_migrate_req' not in lookup('file', remnawave_front_sysctl_file)"
+            success_msg: "a kernel without it is left alone."
+
+        # (e)
+        - name: (e) read the task files
+          set_fact:
+            _nginx_tasks: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/nginx.yml') }}"
+            _node_tasks: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/remnawave.yml') }}"
+            _preview_tasks: "{{ lookup('file', playbook_dir ~ '/../tasks/takeover/preview.yml') }}"
+            _number: '^([1-9][0-9]{0,2})?$'
+
+        - name: (e) assert the order, the shared filter and the checks
+          assert:
+            that:
+              - _nginx_tasks.find('setup/front_sysctl.yml') > 0
+              - _nginx_tasks.find('setup/front_sysctl.yml') < _nginx_tasks.find('Reload nginx for a changed configuration')
+              - _nginx_tasks is search('[|] nginx_sizing[(]')
+              - _preview_tasks is search('[|] nginx_sizing[(]')
+              - ("remnawave_nginx_workers | string is match('" ~ _number ~ "')") in _nginx_tasks
+              - ("remnawave_node_xray_threads | string is match('" ~ _number ~ "')") in _node_tasks
+              - "'' is match(_number)"
+              - "'16' is match(_number)"
+              - "'0' is not match(_number)"
+              - "'half' is not match(_number)"
+              - "'1.5' is not match(_number)"
+            success_msg: "the kernel setting comes first; bad values are refused."
+      always:
+        - name: Clean up
+          file:
+            path: "{{ _dir }}"
+            state: absent

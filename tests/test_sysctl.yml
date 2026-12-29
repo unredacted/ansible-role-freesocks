@@ -19,8 +19,10 @@
 #   (h) a kernel without BBR stops the run and leaves no boot file asking for
 #       it; (k) TIME_WAIT reuse (on by default) is in the drop-in and the
 #       kernel, applied again when the kernel lost it, and off leaves the
-#       drop-in while the kernel keeps it until the next boot; (i) with all
-#       four off the drop-in is removed.
+#       drop-in while the kernel keeps it until the next boot; (l) the same
+#       for the retries of an unanswered connection (2 by default), and a
+#       value outside 1 to 6 stops the run; (i) with all five off the drop-in
+#       is removed.
 # (a)-(d) run with BBR off, to look at the buffers alone.
 #
 # Run: ansible-playbook tests/test_sysctl.yml
@@ -45,6 +47,7 @@
         net.ipv4.tcp_congestion_control: cubic
         net.ipv4.tcp_available_congestion_control: "reno cubic"
         net.ipv4.tcp_tw_reuse: "2"
+        net.ipv4.tcp_syn_retries: "6"
       calls: []
     # eth0: multiqueue, the IPv4 default route. eth1: one queue, the IPv6
     # default route. tun0: a second IPv4 default route with shaping on it.
@@ -449,7 +452,64 @@
               - (lookup('file', _state_file) | from_json)['values']['net.ipv4.tcp_tw_reuse'] == '1'
             success_msg: "off: the line leaves the drop-in."
 
-        - name: (i) all four off
+        - name: (l) the retries alone
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/sysctl.yml
+          vars:
+            node_quic_buffers: false
+            node_udp_buffers: false
+            node_tcp_tw_reuse: false
+        - name: (l) in the drop-in and the kernel
+          assert:
+            that:
+              - (lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml).node_tcp_syn_retries == 2
+              - "'net.ipv4.tcp_syn_retries = 2' in lookup('file', node_sysctl_file)"
+              - "'tcp_tw_reuse =' not in lookup('file', node_sysctl_file)"
+              - (lookup('file', _state_file) | from_json)['values']['net.ipv4.tcp_syn_retries'] == '2'
+            success_msg: "a dead address is given up on sooner, at once and at boot."
+        - name: (l2) run again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/sysctl.yml
+          vars:
+            node_quic_buffers: false
+            node_udp_buffers: false
+            node_tcp_tw_reuse: false
+        - name: (l2) nothing changes
+          assert:
+            that:
+              - _sysctl_written is not changed
+              - _sysctl_applied is not changed
+        - name: (l3) another number
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/sysctl.yml
+          vars:
+            node_tcp_syn_retries: 3
+        - name: (l3) the kernel runs it
+          assert:
+            that:
+              - (lookup('file', _state_file) | from_json)['values']['net.ipv4.tcp_syn_retries'] == '3'
+        - name: (l4) a number that would hang or never connect stops the run
+          block:
+            - include_role:
+                name: ansible-role-freesocks
+                tasks_from: setup/sysctl.yml
+              vars:
+                node_tcp_syn_retries: 0
+            - set_fact:
+                _refused: false
+          rescue:
+            - set_fact:
+                _refused: true
+        - name: (l4) refused, and nothing written
+          assert:
+            that:
+              - _refused | bool
+              - "'net.ipv4.tcp_syn_retries = 3' in lookup('file', node_sysctl_file)"
+
+        - name: (i) all five off
           include_role:
             name: ansible-role-freesocks
             tasks_from: setup/sysctl.yml
@@ -458,6 +518,7 @@
             node_udp_buffers: false
             node_tcp_bbr: false
             node_tcp_tw_reuse: false
+            node_tcp_syn_retries: ""
         - name: (i) the drop-in and the module file are gone
           assert:
             that:

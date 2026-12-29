@@ -15,6 +15,10 @@
 #       raised, and kept in order (low <= pressure <= high)
 #   net.netfilter.nf_conntrack_max   connection-tracking entries, per MiB of
 #       RAM (only where the module is loaded)
+#   net.ipv4.tcp_migrate_req = 1   only with remnawave_nginx_workers set: a
+#       reload to fewer workers closes the listeners of the ones that go, and
+#       the kernel then hands the connections still waiting on them to the
+#       others instead of resetting them (Linux 5.14+; left out before that)
 #
 # Shares of RAM grow with the machine: more RAM raises them on the next run.
 # Separate keys from the node drop-in (QUIC buffers, BBR); nothing else in
@@ -55,6 +59,13 @@
   changed_when: false
   when: _front_conntrack.stat.exists
 
+- name: Read whether waiting connections move to another listener
+  command: sysctl -n net.ipv4.tcp_migrate_req
+  register: _front_migrate_now
+  changed_when: false
+  failed_when: false
+  when: remnawave_nginx_workers | string | length > 0
+
 - name: Work out the limits
   vars:
     _now: "{{ _front_sysctl_now.stdout_lines }}"
@@ -78,7 +89,8 @@
          | combine({'net.netfilter.nf_conntrack_max':
                       [_front_conntrack_now.stdout | int,
                        (ansible_memtotal_mb | int) * (remnawave_front_conntrack_per_mb | int)] | max}
-                   if _front_conntrack.stat.exists else {}) }}
+                   if _front_conntrack.stat.exists else {})
+         | combine({'net.ipv4.tcp_migrate_req': 1} if (_front_migrate_now.rc | default(1)) == 0 else {}) }}
     _front_sysctl_live: >-
       {{ {'net.core.somaxconn': _now[0] | int,
           'net.ipv4.tcp_max_syn_backlog': _now[1] | int,
@@ -87,7 +99,9 @@
           'net.ipv4.tcp_max_orphans': _now[4] | int,
           'net.ipv4.tcp_mem': _mem_now | map('string') | join(' ')}
          | combine({'net.netfilter.nf_conntrack_max': _front_conntrack_now.stdout | int}
-                   if _front_conntrack.stat.exists else {}) }}
+                   if _front_conntrack.stat.exists else {})
+         | combine({'net.ipv4.tcp_migrate_req': _front_migrate_now.stdout | int}
+                   if (_front_migrate_now.rc | default(1)) == 0 else {}) }}
 
 - name: Assert tcp_mem's shares rise
   assert:

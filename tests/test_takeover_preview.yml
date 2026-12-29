@@ -142,6 +142,7 @@
         - {path: "{{ _root }}/proc/sys/net/ipv4/tcp_congestion_control", content: "cubic\n"}
         - {path: "{{ _root }}/proc/sys/net/core/default_qdisc", content: "pfifo_fast\n"}
         - {path: "{{ _root }}/proc/sys/net/ipv4/tcp_tw_reuse", content: "2\n"}
+        - {path: "{{ _root }}/proc/sys/net/ipv4/tcp_syn_retries", content: "6\n"}
         - {path: "{{ _root }}/proc/sys/fs/nr_open", content: "1048576\n"}
         - path: "{{ _root }}/proc/net/route"
           content: |
@@ -314,9 +315,10 @@
               - _r is search('Front server. nginx runs and is KEPT .the role.s configuration., serving amber.origin.example; .* certificate is kept')
               - _r is search('tcp_congestion_control cubic -> bbr')
               - _r is search('tcp_tw_reuse 2 -> 1')
+              - _r is search('tcp_syn_retries 6 -> 2')
               - _r is search('rmem_max 212992 -> 16777216')
               - _r is search('rmem_default 212992 -> 4194304')
-              - _r is search('Kernel drop-in /etc/sysctl.d/60-freesocks-node.conf. WRITTEN .net.core.default_qdisc = fq, net.core.rmem_default = 4194304, net.core.rmem_max = 16777216, net.core.wmem_max = 16777216, net.ipv4.tcp_congestion_control = bbr, net.ipv4.tcp_tw_reuse = 1.')
+              - _r is search('Kernel drop-in /etc/sysctl.d/60-freesocks-node.conf. WRITTEN .net.core.default_qdisc = fq, net.core.rmem_default = 4194304, net.core.rmem_max = 16777216, net.core.wmem_max = 16777216, net.ipv4.tcp_congestion_control = bbr, net.ipv4.tcp_syn_retries = 2, net.ipv4.tcp_tw_reuse = 1.')
               - _r is search('tcp_bbr is loaded at boot from /etc/modules-load.d/freesocks-node.conf .WRITTEN.')
               - _r is search('Kernel. ens3 .the default routes. get the fq qdisc')
               - _r is search('FCP.s router ports 10400-10499. held back from outgoing connections ./etc/sysctl.d/63-freesocks-router.conf')

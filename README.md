@@ -271,8 +271,9 @@ Before the node starts, the role writes one sysctl drop-in of its own (`node_sys
   - **Turning it off.** `node_tcp_bbr: false` puts back what the kernel ran before the role first turned BBR on: the two values are read from the kernel at that moment (on a stock machine the distribution's default, usually `cubic` and `fq_codel`) and kept in `node_sysctl_previous_file`. The role sets them again, hands the interfaces it changed back to that qdisc, and removes the record and the module file. `tcp_bbr` stays loaded until the next boot, unused. A machine an earlier release of the role already gave BBR has no record of what came before: nothing is invented, turning it off there only removes the settings from the drop-in (the run says so), and the kernel takes its own defaults at the next boot.
 
 - **TIME_WAIT reuse** (`node_tcp_tw_reuse`, on by default): `net.ipv4.tcp_tw_reuse = 1`, so new outgoing connections may reuse sockets waiting in TIME_WAIT (the kernel's default, `2`, allows it on loopback only). A REALITY transport opens a connection to its target for every handshake, to borrow the target's answer, and closes it; each such socket then waits 60 s in TIME_WAIT on the node. Toward one target address and port, the node can therefore hold only about one handshake per local port per minute: with the common range `15000-64000`, about 800 handshakes a second. Past that, `connect()` spends kernel CPU looking for a free port, handshakes stall, and clients retry, which adds handshakes. Reuse is safe for outgoing connections with TCP timestamps on (the kernel default). Turning it off removes the line from the drop-in; the kernel keeps `1` until the next boot.
+- **Giving up on dead addresses** (`node_tcp_syn_retries`, `2` by default): `net.ipv4.tcp_syn_retries`, how often an outgoing connection that gets no answer asks again before it fails. The waits double from one second, so `2` gives up after 7 s. Xray tries a destination five times, cuts each try at 16 s and does not notice that the member has left, so with the kernel's `6` a dead address holds a session for about 80 s; with `2` it is about 37 s. It frees memory, not CPU. It covers every outgoing connection of the machine; a site behind a very lossy path can fail where it would have connected late (`3` gives up after 15 s). Empty leaves the kernel's own value alone.
 
-Each run compares what the kernel runs with the drop-in and applies it again when they differ; a second run changes nothing. With all four off the drop-in (and the module file) is removed; the buffer sizes and TIME_WAIT reuse stay as they are until the next boot. `wipe` leaves all of it: harmless on a machine without the node.
+Each run compares what the kernel runs with the drop-in and applies it again when they differ; a second run changes nothing. With all five off the drop-in (and the module file) is removed; the buffer sizes, TIME_WAIT reuse and the retries stay as they are until the next boot. `wipe` leaves all of it: harmless on a machine without the node.
 
 | Variable                   | Default                                    | What                                                    |
 | -------------------------- | ------------------------------------------ | ------------------------------------------------------- |
@@ -282,6 +283,7 @@ Each run compares what the kernel runs with the drop-in and applies it again whe
 | `node_udp_buffer_bytes`    | `4194304`                                  | The size for `net.core.rmem_default`                    |
 | `node_tcp_bbr`             | `true`                                     | BBR congestion control with the fq qdisc                |
 | `node_tcp_tw_reuse`        | `true`                                     | Reuse TIME_WAIT sockets for outgoing connections        |
+| `node_tcp_syn_retries`     | `2`                                        | Retries of an outgoing connection that gets no answer (1 to 6; empty: the kernel's) |
 | `node_sysctl_file`         | `/etc/sysctl.d/60-freesocks-node.conf`     | The role's drop-in                                      |
 | `node_sysctl_modules_file` | `/etc/modules-load.d/freesocks-node.conf`  | Loads `tcp_bbr` at boot (with `node_tcp_bbr`)           |
 | `node_sysctl_previous_file` | `/etc/sysctl.d/60-freesocks-node.previous` | What the kernel ran before BBR (not loaded at boot)     |
@@ -302,9 +304,17 @@ Switching a node from one to the other stops the old one (its open sessions drop
 **Sized for growth (nginx).** Every limit follows the machine, so more RAM or vCPUs raise them on the next run:
 
 - connections: 32 per MiB of RAM in all (about 1M on 32 GiB, half a million sessions), over one worker per vCPU with a quarter on top (`remnawave_nginx_max_connections` sets the total instead);
+- workers: one per vCPU, or `remnawave_nginx_workers`; see [Capping nginx and Xray](#capping-nginx-and-xray);
 - each session reaches Xray from one of `remnawave_nginx_loopback_sources` loopback addresses (64): from a single address the host's ephemeral port range caps one inbound at about 49k sessions whatever the machine has;
 - nginx moves `remnawave_nginx_relay_buffer_kb` (16 KiB) at a time between the edge and Xray, a full TLS record: with nginx's own default of 4 KiB a WebSocket download costs about twice the nginx CPU a GB (loopback test). A session can hold two such buffers;
 - the kernel (`remnawave_front_kernel_tuning`, one drop-in `remnawave_front_sysctl_file` that only ever raises): listen and device backlogs, TIME_WAIT and orphan sockets, `tcp_mem` as shares of RAM (`remnawave_front_tcp_mem_percent`, 12.5/18.75/25 %) and the connection-tracking table (`remnawave_front_conntrack_per_mb`, 64 per MiB).
+
+### Capping nginx and Xray
+
+Fewer nginx workers and Xray threads carry the same traffic for a little less CPU: on a 4-vCPU test node, half of each took about 8 % off nginx and 10 % off Xray per small relayed message, and nothing off opening a session (TLS and the WebSocket upgrade). Both settings are ceilings too: past them members wait while CPUs sit idle, so both are off by default. Measure the busiest hour first, one process at a time (`pidstat -u -C nginx 60`, `pidstat -u -C rw-core 60`), and keep each ceiling at least twice what you read.
+
+- `remnawave_nginx_workers`: nginx's worker processes, one CPU each at most. A worker keeps the connection share it has at one per vCPU, so half the workers hold half the connections in all, and the change is a **reload**: open sessions stay on the old workers for up to `remnawave_nginx_worker_shutdown_timeout`, whose memory is needed on top meanwhile. The role also sets `net.ipv4.tcp_migrate_req = 1` first (with `remnawave_front_kernel_tuning`), so connections waiting on a worker that goes away move to another instead of being reset. With `remnawave_nginx_max_connections` set, the total is kept and each worker's share grows instead, which raises the unit's file limit and **restarts** nginx.
+- `remnawave_node_xray_threads`: how many CPUs Xray may keep busy (`GOMAXPROCS`), its garbage collector included. Not below 8. A change **recreates the node container**, which drops its open sessions once.
 
 **Certificate and key exchange.** An ECDSA P-384 key (`remnawave_nginx_acme_key`, named in the configuration, not left to the module's default of P-256). Key exchange offers hybrid `X25519MLKEM768` first, then X25519, P-384 and P-521, and no P-256 (`remnawave_nginx_ecdh_curve`); this follows the NSA's December 2026 advisory (P-384 or stronger as the classical fallback). Caddy, where it runs, gets the same (`key_type p384` and the same curves). The ACME module answers HTTP-01 on port 80, keeps its account and certificates in `remnawave_nginx_acme_state_dir` (0700) and renews by itself. The applied report's `certificateReady` is whether the port serves a certificate for the origin name, looked for for up to a minute after a start.
 
@@ -444,6 +454,7 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `freesocks_warp_*`                    |                        | See [WARP egress](#warp-egress-freedom-nodes)                             |
 | `fcp_registration_retries` / `_delay` | `60` / `5`             | Polling the node's view                                                   |
 | `remnawave_node_image`                | `remnawave/node:3.4.6` | The node container                                                        |
+| `remnawave_node_xray_threads`         |                        | How many CPUs Xray may keep busy; empty: all. See [Capping nginx and Xray](#capping-nginx-and-xray) |
 | `remnawave_node_rotate_secret`        | `false`                | Write FCP's new node secret even though the node's own is still good (recreates the container) |
 | `remnawave_node_secret_min_days`      | `30`                   | The node's secret is replaced when its certificate has fewer days left    |
 | `remnawave_docker_hub_*`, `remnawave_node_image_pull_backoff` |  | See [Pulling the node image](#pulling-the-node-image)                 |
@@ -456,6 +467,7 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `remnawave_front_server`              | `nginx`                | `nginx` or `caddy`; see [Front server](#front-server-caddy-or-nginx)       |
 | `remnawave_caddy_purge`               | `true`                 | Remove Caddy entirely where it is not the front server                    |
 | `remnawave_nginx_max_connections`     | 32 per MiB of RAM      | Connections nginx can hold in all                                         |
+| `remnawave_nginx_workers`             |                        | nginx worker processes; empty: one per vCPU. See [Capping nginx and Xray](#capping-nginx-and-xray) |
 | `remnawave_nginx_loopback_sources`    | `64`                   | Loopback addresses nginx reaches Xray from                                |
 | `remnawave_nginx_relay_buffer_kb`     | `16`                   | KiB nginx moves at a time between the edge and Xray (4 to 64)             |
 | `remnawave_nginx_stream_timeout`      | `1h`                   | How long a proxied stream may stay silent                                 |

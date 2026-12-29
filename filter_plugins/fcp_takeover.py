@@ -453,6 +453,8 @@ def fcp_takeover_report(r):
             k.append("default_qdisc %s -> fq (and fq on the default routes' interfaces)" % (sy.get("default_qdisc") or "?"))
     if st.get("tw_reuse") and sy.get("tcp_tw_reuse") != "1":
         k.append("tcp_tw_reuse %s -> 1" % (sy.get("tcp_tw_reuse") or "?"))
+    if st.get("syn_retries") and sy.get("tcp_syn_retries") != str(st.get("syn_retries")):
+        k.append("tcp_syn_retries %s -> %s" % (sy.get("tcp_syn_retries") or "?", st.get("syn_retries")))
     add("Kernel: %s." % ("; ".join(k) if k else "already runs as the role sets it"))
     # The drop-in the run writes: the same settings, so the kernel keeps them
     # at the next boot (setup/sysctl.yml "Work out the settings").
@@ -468,6 +470,8 @@ def fcp_takeover_report(r):
         want.update({"net.core.default_qdisc": "fq", "net.ipv4.tcp_congestion_control": "bbr"})
     if st.get("tw_reuse"):
         want["net.ipv4.tcp_tw_reuse"] = "1"
+    if st.get("syn_retries"):
+        want["net.ipv4.tcp_syn_retries"] = str(st.get("syn_retries"))
     dropin = r.get("sysctl_dropin")
     has = dict(re.findall(r"(?m)^(net[.][a-z0-9_.]+) = (\S+) *$", dropin or ""))
     if not want:
