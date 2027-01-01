@@ -467,7 +467,8 @@ FCP's per-name REALITY cover-site router (FCP `docs/edges.md`, "A list with a si
 | `remnawave_nginx_max_connections`     | 32 per MiB of RAM      | Connections nginx can hold in all                                         |
 | `remnawave_nginx_loopback_sources`    | `64`                   | Loopback addresses nginx reaches Xray from                                |
 | `remnawave_nginx_relay_buffer_kb`     | `16`                   | KiB nginx moves at a time between the edge and Xray (4 to 64)             |
-| `remnawave_nginx_stream_timeout`      | `2m`                   | How long a proxied stream may stay silent both ways before nginx closes it |
+| `remnawave_nginx_tunnel_timeout`      | `2m`                   | How long a WebSocket session may stay silent both ways before nginx closes it |
+| `remnawave_nginx_stream_timeout`      | `1h`                   | How long an XHTTP or gRPC stream may stay silent                          |
 | `remnawave_nginx_worker_shutdown_timeout` | `10m`              | How long old workers keep sessions after a reload or upgrade              |
 | `remnawave_nginx_error_log_level`     | `crit`                 | Lower levels write client addresses                                       |
 | `remnawave_nginx_*` (others)          |                        | Configuration path, signing key, ACME directory and state, resolvers, backlog |
