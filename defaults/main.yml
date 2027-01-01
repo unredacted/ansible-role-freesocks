@@ -379,7 +379,7 @@ remnawave_nginx_acme_state_dir: /var/lib/nginx-acme/freesocks
 remnawave_nginx_resolvers: []
 # How many connections nginx can hold in all (each session holds two: the
 # edge's and the loopback one to Xray). Empty: 32 per MiB of the machine's RAM
-# (about 1M on 32 GiB, half a million sessions), so more RAM raises it on the
+# (about 1M on 32 GiB; memory runs out well before), so more RAM raises it on the
 # next run. Each worker (one per vCPU) gets its share plus a quarter, at least
 # 16384; nginx sets each slot up at start, about 0.5 KiB a slot.
 remnawave_nginx_max_connections: ""
@@ -396,8 +396,16 @@ remnawave_nginx_relay_buffer_kb: 16
 # The listen queue of each listener (the kernel caps it at net.core.somaxconn,
 # which remnawave_front_kernel_tuning raises to match).
 remnawave_nginx_backlog: 65535
-# How long a proxied stream may stay silent before nginx closes it. Sessions
-# through an edge often idle for minutes between packets.
+# How long a WebSocket (or HTTP Upgrade) session may stay silent, in BOTH
+# directions, before nginx closes it. Every open session costs memory here and
+# in Xray whether it is used or not, and apps leave many open that they never
+# use again: on a busy front those fill the machine. Xray closes an idle one
+# after 5 minutes by itself, so anything longer does nothing. Traffic either way
+# keeps a session open, and an app whose connection was closed opens a new one.
+remnawave_nginx_tunnel_timeout: 2m
+# The same for XHTTP and gRPC, where it is not about the session as a whole: an
+# XHTTP upload can travel in requests of its own, so the download's may be silent
+# for as long as the upload takes. Xray's own idle limit ends those sessions.
 remnawave_nginx_stream_timeout: 1h
 # A reload or a package upgrade starts new workers; the old ones keep their
 # open sessions until they end or this passes.

@@ -44,6 +44,7 @@
     remnawave_nginx_acme_key: "{{ _defaults.remnawave_nginx_acme_key }}"
     remnawave_nginx_ecdh_curve: "{{ _defaults.remnawave_nginx_ecdh_curve }}"
     remnawave_nginx_stream_timeout: "{{ _defaults.remnawave_nginx_stream_timeout }}"
+    remnawave_nginx_tunnel_timeout: "{{ _defaults.remnawave_nginx_tunnel_timeout }}"
     remnawave_nginx_worker_shutdown_timeout: "{{ _defaults.remnawave_nginx_worker_shutdown_timeout }}"
     remnawave_nginx_error_log_level: "{{ _defaults.remnawave_nginx_error_log_level }}"
     remnawave_nginx_loopback_sources: "{{ _defaults.remnawave_nginx_loopback_sources }}"
@@ -117,10 +118,21 @@
 
         # (b)
         - name: Assert the routes
+          vars:
+            _tunnel: "{{ _conf.split('location = /ws {')[1].split('}')[0] }}"
+            _xhttp: "{{ _conf.split('location ^~ /ws/ {')[1].split('}')[0] }}"
           assert:
             that:
               - "'location = /ws {' in _conf"
               - "'location ^~ /ws/ {' in _conf"
+              # A tunnel silent both ways is closed soon: idle ones fill a busy front's
+              # memory. Never XHTTP or gRPC, whose download may be silent during an upload.
+              - _tunnel is search('proxy_read_timeout 2m;')
+              - _tunnel is search('proxy_send_timeout 2m;')
+              - _xhttp is search('proxy_read_timeout 1h;')
+              - _xhttp is search('proxy_send_timeout 1h;')
+              - "'grpc_read_timeout 1h;' in _conf"
+              - "'grpc_send_timeout 1h;' in _conf"
               - "'location = /xh {' in _conf"
               - "'location ^~ /xh/ {' in _conf"
               - _conf.count('proxy_pass http://127.0.0.1:8443;') == 2
