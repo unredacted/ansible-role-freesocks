@@ -121,6 +121,10 @@
             that:
               - "'location = /ws {' in _conf"
               - "'location ^~ /ws/ {' in _conf"
+              # A session silent both ways is closed soon: idle ones fill a busy front's memory.
+              - _defaults.remnawave_nginx_stream_timeout == '2m'
+              - "'proxy_read_timeout 2m;' in _conf"
+              - "'proxy_send_timeout 2m;' in _conf"
               - "'location = /xh {' in _conf"
               - "'location ^~ /xh/ {' in _conf"
               - _conf.count('proxy_pass http://127.0.0.1:8443;') == 2
