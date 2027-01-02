@@ -48,6 +48,9 @@ refusals the real FCP applies (FCP docs/servers.md "Node registration",
                                                                        provisions WARP egress
                                                                        (Freedom nodes' bootstrap
                                                                        answers carry egress.warp)
+  POST   /__dns_redirect {port?}                                       test hook: the bootstrap
+                                                                       answers carry dnsRedirect
+                                                                       {port} (null without one)
   POST   /__enroll_code {code, slug, mode, name, acmeEmail?,             test hook: an admin
                 publicAddress?, state?, token?, extraVars?,            made an enrollment
                 contractVersion?}                                      code (state: waiting
@@ -89,6 +92,11 @@ refused. Reports keep it as `egressWarp` (None when absent).
 Any applied report may carry `nodeResolver: {ready: bool, port: int}` (the
 node-local resolver); any other shape is refused. Reports keep it as
 `nodeResolver` (None when absent).
+
+Every bootstrap answer carries `dnsRedirect`: `{port}` once `/__dns_redirect`
+named one, else null (the key is absent under `old_fcp`). Any applied report
+may carry `dnsRedirect: {ready: bool, port: int}`; any other shape is refused.
+Reports keep it as `dnsRedirect` (None when absent).
 
 Any applied report may carry `routerPortsFree`: the cover-site router ports
 nothing listens on, as FCP's contract takes it (a list of at most 200 integers
@@ -180,8 +188,9 @@ STATE = {
     "tokens": {},  # token -> {"scopes": [...], "boundary": {...} | None}
     "secrets_served": 0,
     "port_changes": [],  # [{id, key, port, protocol, state: waiting|confirmed|settled}]
-    "applied_reports": [],  # [{name, firewall, egressWarp, routerPortsFree, nodeResolver}]
+    "applied_reports": [],  # [{name, firewall, egressWarp, routerPortsFree, nodeResolver, dnsRedirect}]
     "egress": None,  # {"port": 40000} while the backend provisions WARP egress
+    "dns_redirect": None,  # {"port": N} while the bootstrap answers ask for the redirect
     "confirmations": [],  # [{id, name, port, protocol}]
     "put_bodies": [],  # [{name, machineName}] (what each enrollment PUT carried)
     "enroll_codes": {},  # normalized code -> {state, vars, contractVersion}
@@ -293,6 +302,20 @@ def _resolver_report(body):
         raise ValueError("nodeResolver.ready")
     if not isinstance(r["port"], int) or isinstance(r["port"], bool) or not 1 <= r["port"] <= 65535:
         raise ValueError("nodeResolver.port")
+    return r
+
+
+def _dns_redirect_report(body):
+    """The applied report's `dnsRedirect`: None when absent; raises on a bad shape."""
+    if "dnsRedirect" not in body:
+        return None
+    r = body["dnsRedirect"]
+    if not isinstance(r, dict) or set(r) != {"ready", "port"}:
+        raise ValueError("dnsRedirect")
+    if not isinstance(r["ready"], bool):
+        raise ValueError("dnsRedirect.ready")
+    if not isinstance(r["port"], int) or isinstance(r["port"], bool) or not 1 <= r["port"] <= 65535:
+        raise ValueError("dnsRedirect.port")
     return r
 
 
@@ -617,6 +640,11 @@ class Handler(BaseHTTPRequestHandler):
             STATE["egress"] = {"port": int(body.get("port") or 40000)} if body.get("enabled") else None
             self._send(200, {"ok": True, "egress": STATE["egress"]})
             return True
+        if self.path == "/__dns_redirect":
+            body = self._body()
+            STATE["dns_redirect"] = {"port": body["port"]} if "port" in body else None
+            self._send(200, {"ok": True, "dnsRedirect": STATE["dns_redirect"]})
+            return True
         if self.path == "/__adopt":
             body = self._body()
             slug, name, mode = body.get("slug"), body.get("name"), body.get("mode")
@@ -782,6 +810,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             if STATE["scenario"] != "old_fcp":
                 answer["firewall"] = _firewall(i, key)
+                answer["dnsRedirect"] = STATE["dns_redirect"]
             if STATE["egress"] and i["mode"]["slug"].startswith("freedom-"):
                 answer["egress"] = {"warp": {"port": STATE["egress"]["port"]}}
             return self._send(200, answer)
@@ -792,6 +821,7 @@ class Handler(BaseHTTPRequestHandler):
                 egress_warp = _egress_report(body)
                 router_free = _router_report(body)
                 node_resolver = _resolver_report(body)
+                dns_redirect = _dns_redirect_report(body)
             except ValueError as e:
                 return self._error(400, "validation", f"The applied report is not usable: {e}")
             if i["retirement"]:
@@ -805,7 +835,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "validation", "nodeStarted")
             STATE["applied_reports"].append(
                 {"name": i["name"], "firewall": reported, "egressWarp": egress_warp, "routerPortsFree": router_free,
-                 "nodeResolver": node_resolver}
+                 "nodeResolver": node_resolver, "dnsRedirect": dns_redirect}
             )
             # The firewall report holds whatever the revision (a re-report too).
             for c in STATE["port_changes"]:

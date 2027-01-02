@@ -2,6 +2,12 @@
 # defaults/main.yml): the container every node runs, Xray included, facing the
 # internet. Nothing else looks inside it.
 #
+# And in every Xray release the role may mount over the image's own
+# (remnawave_node_xray_releases): off by default, so no node image scan sees it.
+# The same run checks that both pinned SHA-256 are the published files' and
+# that the amd64 one runs under its version. Its findings have a category of
+# their own (binary/node-xray) and share the issue.
+#
 # Grype runs from its digest-pinned image (.github/ci-tools/Dockerfile, which
 # Dependabot keeps current), not through a scanner action: a mutable tag on a
 # scanner action is how trivy-action's users were hit in March 2026. Only CVEs
@@ -72,7 +78,30 @@ jobs:
       - name: Pull the node image
         run: docker pull "$NODE_IMAGE"
 
-      # The table goes to this log; the SARIF and JSON to the steps below.
+      # Checked as the role checks them (tasks/setup/node_xray.yml). Both
+      # architectures are built from the same modules: amd64 is scanned.
+      - name: Fetch the Xray releases the role may mount
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import yaml
+          d = yaml.safe_load(open("defaults/main.yml"))
+          for version, pins in d["remnawave_node_xray_releases"].items():
+              print(d["remnawave_node_xray_url"], version, pins["amd64"], pins["arm64"])
+          ' > "$RUNNER_TEMP/releases"
+          [ -s "$RUNNER_TEMP/releases" ] || { echo "::error::no remnawave_node_xray_releases in defaults/main.yml"; exit 1; }
+          while read -r url version amd64 arm64; do
+            dir="$RUNNER_TEMP/xray/xray-$version"
+            mkdir -p "$dir"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/amd64.zip" "$url/v$version/Xray-linux-64.zip"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/arm64.zip" "$url/v$version/Xray-linux-arm64-v8a.zip"
+            printf '%s  %s\n' "$amd64" "$RUNNER_TEMP/amd64.zip" "$arm64" "$RUNNER_TEMP/arm64.zip" | sha256sum -c -
+            unzip -q -j "$RUNNER_TEMP/amd64.zip" xray -d "$dir"
+            chmod 0755 "$dir/xray"
+            "$dir/xray" version | grep -F "Xray $version "
+          done < "$RUNNER_TEMP/releases"
+
+      # The tables go to this log; the SARIF and JSON to the steps below.
       - name: Scan with Grype
         run: |
           set -euo pipefail
@@ -82,22 +111,32 @@ jobs:
             -v "$RUNNER_TEMP/grype:/out" \
             "$GRYPE_IMAGE" "docker:$NODE_IMAGE" --only-fixed \
             -o table -o sarif=/out/grype.sarif -o json=/out/grype.json
+          docker run --rm \
+            -v "$RUNNER_TEMP/xray:/xray:ro" \
+            -v "$RUNNER_TEMP/grype:/out" \
+            "$GRYPE_IMAGE" dir:/xray --only-fixed \
+            -o table -o sarif=/out/xray.sarif -o json=/out/xray.json
 
       - name: Job summary
         id: summary
         run: |
           set -euo pipefail
-          counts="$(jq -r '[.matches[].vulnerability.severity] as $s
-            | [["Critical", "High", "Medium", "Low", "Negligible", "Unknown"][] as $k
-              | ($s | map(select(. == $k)) | length) as $n | select($n > 0) | "\($n) \($k)"]
-            | join(", ")' "$RUNNER_TEMP/grype/grype.json")"
-          echo "- \`$NODE_IMAGE\`: ${counts:-no fixable CVEs}" >> "$GITHUB_STEP_SUMMARY"
+          counts() {
+            jq -r '[.matches[].vulnerability.severity] as $s
+              | [["Critical", "High", "Medium", "Low", "Negligible", "Unknown"][] as $k
+                | ($s | map(select(. == $k)) | length) as $n | select($n > 0) | "\($n) \($k)"]
+              | join(", ") | if . == "" then "no fixable CVEs" else . end' "$RUNNER_TEMP/grype/$1"
+          }
+          {
+            echo "- \`$NODE_IMAGE\`: $(counts grype.json)"
+            echo "- The role's own Xray ($(cut -d' ' -f2 "$RUNNER_TEMP/releases" | paste -sd' ' -)): $(counts xray.json)"
+          } >> "$GITHUB_STEP_SUMMARY"
           mkdir -p "$RUNNER_TEMP/report"
-          jq -c '[.matches[] | select(.vulnerability.severity == "Critical") | {
+          jq -c -s '[.[].matches[] | select(.vulnerability.severity == "Critical") | {
               id: .vulnerability.id, package: .artifact.name, version: .artifact.version,
               fixed: (.vulnerability.fix.versions | join(", ")),
               path: (.artifact.locations[0].path // "")}] | unique' \
-            "$RUNNER_TEMP/grype/grype.json" > "$RUNNER_TEMP/report/critical.json"
+            "$RUNNER_TEMP/grype/grype.json" "$RUNNER_TEMP/grype/xray.json" > "$RUNNER_TEMP/report/critical.json"
           echo "critical=$(jq length "$RUNNER_TEMP/report/critical.json")" >> "$GITHUB_OUTPUT"
 
       - name: Upload to code scanning
@@ -105,6 +144,12 @@ jobs:
         with:
           sarif_file: ${{ runner.temp }}/grype/grype.sarif
           category: image/remnawave-node
+
+      - name: Upload the Xray findings to code scanning
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/grype/xray.sarif
+          category: binary/node-xray
 
       - uses: actions/upload-artifact@v7
         with:
@@ -142,14 +187,18 @@ jobs:
           set -euo pipefail
           node="$(sed -nE 's/^remnawave_node_image:[[:space:]]*"?([^"[:space:]]+)"?.*$/\1/p' defaults/main.yml)"
           # An alert is one CVE in one package at one path: the rule is
-          # "<CVE>-<package>" and the location "<image name>/<path>". Like the
+          # "<CVE>-<package>" and the location "<image name>/<path>", or the
+          # path alone for the role's own Xray (/xray-<version>/xray). Like the
           # alert itself, a dismissal holds across package versions. Not
           # filtered by severity: GitHub's rating can differ from Grype's.
           dismissed="$(gh api --paginate "repos/$GH_REPO/code-scanning/alerts?tool_name=Grype&state=dismissed&per_page=100" \
-            --jq '.[] | select(.most_recent_instance.category == "image/remnawave-node")
-              | "\(.rule.id) \(.most_recent_instance.location.path | sub("^[^/]*/"; ""))"' | jq -R . | jq -s .)"
+            --jq '.[] | .most_recent_instance as $i
+              | (if $i.category == "image/remnawave-node" then ($i.location.path | sub("^[^/]*/"; ""))
+                 elif $i.category == "binary/node-xray" then $i.location.path
+                 else empty end) as $path
+              | "\(.rule.id) \($path | sub("^/+"; ""))"' | jq -R . | jq -s .)"
           jq --argjson dismissed "$dismissed" \
-            'map(select("\(.id)-\(.package) \(.path)" | IN($dismissed[]) | not))' \
+            'map(select("\(.id)-\(.package) \(.path | sub("^/+"; ""))" | IN($dismissed[]) | not))' \
             report/critical.json > open.json
           total="$(jq length open.json)"
           skipped=$(($(jq length report/critical.json) - total))
@@ -158,12 +207,12 @@ jobs:
             --json number --jq '.[0].number // empty')"
           if [ "$total" -eq 0 ]; then
             if [ -n "$existing" ]; then
-              gh issue close "$existing" --comment "\`$node\` has no critical CVE with a released fix left to act on ($skipped dismissed; $RUN_URL). Closing automatically."
+              gh issue close "$existing" --comment "\`$node\` and the role's own Xray have no critical CVE with a released fix left to act on ($skipped dismissed; $RUN_URL). Closing automatically."
             fi
             exit 0
           fi
           {
-            echo "The daily scan found **$total** critical CVEs with a released fix in \`$node\`, the image every node runs ([run]($RUN_URL))."
+            echo "The daily scan found **$total** critical CVEs with a released fix in \`$node\`, the image every node runs, or in an Xray release the role may mount over its own (\`/xray-<version>/xray\` below) ([run]($RUN_URL))."
             echo
             echo "| CVE | Package | Installed | Fixed in | Path |"
             echo "|---|---|---|---|---|"
@@ -173,7 +222,7 @@ jobs:
               echo "Left out: $skipped critical findings dismissed in the Security tab."
             fi
             echo
-            echo "The fix is a newer node image. Its Xray must be one FCP's client checks prove before remnawave_node_image moves; dismiss a finding that does not apply in the Security tab, and the next run leaves it out."
+            echo "The fix is a newer node image. Its Xray must be one FCP's client checks prove before remnawave_node_image moves. For the role's own Xray it is a newer release in remnawave_node_xray_releases; dismiss a finding that does not apply in the Security tab, and the next run leaves it out."
             echo
             echo "_Filed automatically by \`.github/workflows/image-scan.yml\`._"
           } > body.md

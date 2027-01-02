@@ -1,0 +1,429 @@
+---
+# tests/test_dns_redirect.yml
+#
+# Offline test of the public DNS redirect (tasks/setup/dns_redirect*.yml):
+#   against a fake host (tests/fake_dns_redirect.py behind `ss`, `nft`,
+#   `systemctl` and `modprobe`, tests/fake_sysctl.py):
+#   (a) set up: the live table redirects, the unit is enabled, connection
+#       tracking is raised now and at boot, ready with nothing listening on
+#       the port yet; (a2) again: nothing changes; (a3) a flushed ruleset is
+#       loaded again; (a4) another port replaces the first; (a5) a larger
+#       connection-tracking limit is kept;
+#   (b) UDP 53 held by another program on one public address: not ready and an
+#       earlier redirect taken down; (b2) listeners that cannot be read; (b3)
+#       a privileged port, no port: the same;
+#   (c) a load that fails, (c2) a ruleset nft refuses: not ready, the earlier
+#       redirect taken down, the run goes on;
+#   (d) taken down; (d2) again: nothing changes; (d3) a take-down that fails
+#       does not stop the run;
+#   (f) the filters: who counts as holding UDP 53, the port, the live table;
+#   (t) the ruleset and the unit, with `nft -c` where nft and sudo are (CI);
+#   against tests/mock_fcp.py:
+#   (m) the bootstrap key kept (null and an FCP without it: none), the report
+#       {ready, port} as a JSON bool and number, ready false when the run did
+#       not handle it or handled another port, a malformed one refused;
+#   (s) the structure: defaults, the order in main.yml, the wipe.
+# What the kernel does with the rules is not covered here.
+#
+# Run: ansible-playbook tests/test_dns_redirect.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _dir: "{{ playbook_dir }}/.dns-redirect"
+    _state_file: "{{ playbook_dir }}/.dns-redirect/host.json"
+    _kernel: "{{ playbook_dir }}/.dns-redirect/kernel.json"
+    _fcp_become: false
+    node_name: "quiet-falcon-nest"
+    ansible_memtotal_mb: 8192
+    freesocks_dns_redirect_file: "{{ playbook_dir }}/.dns-redirect/freesocks/dns-redirect.nft"
+    freesocks_dns_redirect_unit: freesocks-dns-redirect.service
+    freesocks_dns_redirect_unit_dir: "{{ playbook_dir }}/.dns-redirect/units"
+    freesocks_dns_redirect_sysctl_file: "{{ playbook_dir }}/.dns-redirect/64-dns.conf"
+    freesocks_dns_redirect_modules_file: "{{ playbook_dir }}/.dns-redirect/modules.conf"
+    _all_files: [dns-redirect.nft, freesocks-dns-redirect.service, 64-dns.conf, modules.conf]
+    _loopback:
+      - 'udp UNCONN 0 0 127.0.0.1:53 0.0.0.0:* users:(("unbound",pid=7,fd=3))'
+      - 'udp UNCONN 0 0 [::1]:53 [::]:* users:(("unbound",pid=7,fd=5))'
+      - 'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=283,fd=14))'
+      - 'tcp LISTEN 0 256 0.0.0.0:443 0.0.0.0:* users:(("rw-core",pid=9,fd=4))'
+  environment:
+    PATH: "{{ playbook_dir }}/.dns-redirect/bin:{{ lookup('env', 'PATH') }}"
+    FAKE_DNS_REDIRECT_STATE: "{{ playbook_dir }}/.dns-redirect/host.json"
+    FAKE_DNS_REDIRECT_UNIT_DIR: "{{ playbook_dir }}/.dns-redirect/units"
+    FAKE_SYSCTL_STATE: "{{ playbook_dir }}/.dns-redirect/kernel.json"
+  tasks:
+    - block:
+        - name: Start from a clean host
+          file:
+            path: "{{ item.path }}"
+            state: "{{ item.state }}"
+          loop:
+            - {path: "{{ _dir }}", state: absent}
+            - {path: "{{ _dir }}/bin", state: directory}
+            - {path: "{{ _dir }}/units", state: directory}
+
+        - name: Put the fake tools on the PATH
+          file:
+            src: "{{ playbook_dir }}/{{ item.src }}"
+            dest: "{{ _dir }}/bin/{{ item.name }}"
+            state: link
+          loop:
+            - {name: ss, src: fake_dns_redirect.py}
+            - {name: nft, src: fake_dns_redirect.py}
+            - {name: systemctl, src: fake_dns_redirect.py}
+            - {name: modprobe, src: fake_dns_redirect.py}
+            - {name: sysctl, src: fake_sysctl.py}
+
+        - name: The host and its kernel
+          copy:
+            dest: "{{ item.dest }}"
+            content: "{{ item.content | to_json }}"
+          loop:
+            - {dest: "{{ _state_file }}", content: {ss: "{{ _loopback }}", live: "", enabled: false, active: false}}
+            - {dest: "{{ _kernel }}", content: {net.netfilter.nf_conntrack_max: "262144"}}
+
+        # (a)
+        - name: (a) set up
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {asked: {port: 5300}}}
+        - name: (a) live, enabled, connection tracking raised, ready
+          assert:
+            that:
+              - "_dns_redirect_report == {'ready': true, 'port': 5300}"
+              - _h.live | dns_redirect_live(5300)
+              - _h.enabled and _h.active
+              - _left == _all_files
+              - "(lookup('file', _kernel) | from_json)['net.netfilter.nf_conntrack_max'] == '524288'"
+              - "'net.netfilter.nf_conntrack_max = 524288' in lookup('file', freesocks_dns_redirect_sysctl_file)"
+              - "'nf_conntrack' in lookup('file', freesocks_dns_redirect_modules_file).splitlines()"
+            success_msg: "redirected, loaded at boot, 524288 tracked connections on 8 GiB; ready."
+
+        - name: (a2) again
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {asked: {port: 5300}}}
+        - name: (a2) nothing changes
+          assert:
+            that:
+              - "_dns_redirect_report == {'ready': true, 'port': 5300}"
+              - _did == []
+              - lookup('file', _kernel ~ '.applied').splitlines() | length == 1
+            success_msg: "a second run changes nothing."
+
+        - name: (a3) a flushed ruleset
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {host: {live: ""}, asked: {port: 5300}}}
+        - name: (a3) loaded again
+          assert:
+            that:
+              - "_did == ['systemctl restart freesocks-dns-redirect.service']"
+              - _h.live | dns_redirect_live(5300)
+              - _dns_redirect_report.ready | bool
+            success_msg: "a table that went away is loaded again."
+
+        - name: (a5) a larger limit on the machine
+          copy:
+            dest: "{{ _kernel }}"
+            content: '{"net.netfilter.nf_conntrack_max": "4194304"}'
+
+        - name: (a4) FCP names another port
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {asked: {port: 5301}}}
+        - name: (a4, a5) the port replaced, the larger limit kept
+          assert:
+            that:
+              - "_dns_redirect_report == {'ready': true, 'port': 5301}"
+              - _h.live | dns_redirect_live(5301)
+              - "'5300' not in _h.live"
+              - "(lookup('file', _kernel) | from_json)['net.netfilter.nf_conntrack_max'] == '4194304'"
+              - "'nf_conntrack_max = 4194304' in lookup('file', freesocks_dns_redirect_sysctl_file)"
+            success_msg: "the new port replaces the old; connection tracking is never lowered."
+
+        # (b), with (a4)'s redirect in place
+        - name: (b) another program takes UDP 53 on one public address
+          include_tasks: dns_redirect_case.yml
+          vars:
+            _case:
+              host: {ss: "{{ _loopback + ['udp UNCONN 0 0 203.0.113.5:53 0.0.0.0:* users:((\"named\",pid=5,fd=3))'] }}"}
+              asked: {port: 5301}
+        - name: (b) not ready, taken down
+          assert:
+            that:
+              - "_dns_redirect_report == {'ready': false, 'port': 5301}"
+              - "'named 203.0.113.5' in _dns_redirect_refused"
+              - _h.live == ''
+              - not _h.enabled
+              - _left == []
+            success_msg: "a taken UDP 53: not ready, and the earlier redirect is gone."
+
+        - name: (b2, b3) what else keeps it off
+          include_tasks: dns_redirect_case.yml
+          loop:
+            - {host: {ss_fails: true}, asked: {port: 5300}, refused: "could not be read"}
+            - {host: {ss_fails: false, ss: ["udp UNCONN 0 0 what"]}, asked: {port: 5300}, refused: "could not be read"}
+            - {host: {ss: []}, asked: {port: 443}, refused: "no port from 1024"}
+            - {host: {}, asked: {port: 70000}, refused: "no port from 1024"}
+            - {host: {}, asked: {}, refused: "no port from 1024"}
+          loop_control:
+            loop_var: _case
+
+        # (c)
+        - name: (c) set up again
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {host: {ss: "{{ _loopback }}"}, asked: {port: 5300}}}
+        - name: (c) in place
+          assert:
+            that:
+              - _dns_redirect_report.ready | bool
+        - name: (c) the next load fails
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {host: {load_fails: true}, asked: {port: 5302}}}
+        - name: (c) not ready, the earlier one taken down, the run went on
+          assert:
+            that:
+              - "_dns_redirect_report == {'ready': false, 'port': 5302}"
+              - "'Load the redirect now' in _dns_redirect_failed"
+              - _h.live == ''
+              - _left == []
+            success_msg: "a load that fails: not ready, nothing half made."
+        - name: (c2) nft refuses the ruleset
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {host: {load_fails: false, nft_refuses: true}, asked: {port: 5300}}}
+        - name: (c2) not ready, never loaded
+          assert:
+            that:
+              - "_dns_redirect_report == {'ready': false, 'port': 5300}"
+              - "_h.calls | select('search', 'systemctl restart') | list == []"
+              - _left == []
+            success_msg: "a ruleset nft refuses is never loaded."
+
+        # (d)
+        - name: (d) set up once more
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {host: {nft_refuses: false}, asked: {port: 5300}}}
+        - name: (d3) a take-down that fails
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {host: {delete_fails: true}}}
+        - name: (d3) the run went on
+          assert:
+            that:
+              - _h.live | length > 0
+            success_msg: "a take-down that fails does not stop the run."
+        - name: (d) FCP no longer asks
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {host: {delete_fails: false}}}
+        - name: (d) gone
+          assert:
+            that:
+              - _h.live == ''
+              - not _h.enabled
+              - _left == []
+            success_msg: "table, unit and files are gone."
+        - name: (d2) again
+          include_tasks: dns_redirect_case.yml
+          vars: {_case: {}}
+        - name: (d2) nothing changes
+          assert:
+            that:
+              - _did == []
+            success_msg: "a machine without the redirect is not changed."
+
+        # (f)
+        - name: (f) who holds UDP 53
+          assert:
+            that:
+              - "(_loopback | dns_redirect_holders) == {'ok': true, 'holders': []}"
+              - "([] | dns_redirect_holders) == {'ok': true, 'holders': []}"
+              - "(_lines | dns_redirect_holders).holders == ['dnsmasq 192.0.2.1', 'named 2001:db8::5', 'unbound fe80::1', 'unknown *', 'unknown 0.0.0.0', 'unknown ::']"
+              - "(['udp UNCONN 0 0 [::ffff:127.0.0.1]:53 *:*'] | dns_redirect_holders).holders == []"
+              - "not (['udp UNCONN 0 0 nowhere:53 *:*'] | dns_redirect_holders).ok"
+              - "not (['garbage'] | dns_redirect_holders).ok"
+            success_msg: "wildcards and every address but loopback hold UDP 53; TCP and other ports do not."
+          vars:
+            _lines:
+              - 'udp UNCONN 0 0 192.0.2.1%virbr0:53 0.0.0.0:* users:(("dnsmasq",pid=9,fd=4))'
+              - 'udp UNCONN 0 0 [2001:db8::5]:53 [::]:* users:(("named",pid=5,fd=3))'
+              - 'udp UNCONN 0 0 [fe80::1]%eth0:53 [::]:* users:(("unbound",pid=7,fd=3))'
+              - 'udp UNCONN 0 0 0.0.0.0%docker0:53 0.0.0.0:*'
+              - 'udp UNCONN 0 0 *:53 *:*'
+              - 'udp UNCONN 0 0 [::]:53 [::]:*'
+              - 'udp UNCONN 0 0 0.0.0.0:5353 0.0.0.0:*'
+              - 'tcp LISTEN 0 5 203.0.113.7:53 0.0.0.0:*'
+        - name: (f) the port and the live table
+          assert:
+            that:
+              - "({'port': 5300} | dns_redirect_port | int) == 5300"
+              - "({'port': '5300'} | dns_redirect_port | int) == 5300"
+              - "({'port': true} | dns_redirect_port | int) == 0"
+              - "({'port': 0} | dns_redirect_port | int) == 0"
+              - "({'port': 65536} | dns_redirect_port | int) == 0"
+              - "({} | dns_redirect_port | int) == 0"
+              - _live | dns_redirect_live(5300)
+              - not (_live | dns_redirect_live(530))
+              - not (_live | replace('drop', 'accept') | dns_redirect_live(5300))
+              - not (_live | replace('iifname != "lo" ', '') | dns_redirect_live(5300))
+              - not ('' | dns_redirect_live(5300))
+            success_msg: "a port is an int in range; the live table must hold both rules for it."
+          vars:
+            # As nft 1.0.6 and 1.1.3 print it.
+            _live: |
+              table inet freesocks_dns_redirect {
+              	chain direct {
+              		type filter hook prerouting priority mangle; policy accept;
+              		iifname != "lo" fib daddr type local udp dport 5300 counter packets 3 bytes 107 drop
+              	}
+
+              	chain prerouting {
+              		type nat hook prerouting priority dstnat; policy accept;
+              		iifname != "lo" fib daddr type local udp dport 53 redirect to :5300
+              	}
+              }
+
+        # (t)
+        - name: (t) render the ruleset and the unit
+          template:
+            src: "{{ playbook_dir }}/../templates/dns_redirect/{{ item }}.j2"
+            dest: "{{ _dir }}/{{ item }}"
+          loop: [dns-redirect.nft, freesocks-dns-redirect.service]
+          vars:
+            _dns_redirect_port: 5300
+        - name: (t) the rules and the unit
+          assert:
+            that:
+              - "'table inet freesocks_dns_redirect\\ndelete table inet freesocks_dns_redirect\\ntable inet freesocks_dns_redirect {' in _rules"
+              - "'type nat hook prerouting priority dstnat; policy accept;' in _rules"
+              - "'iifname != \"lo\" fib daddr type local udp dport 53 redirect to :5300\\n' in _rules"
+              # the direct drop looks before the redirect rewrites the port
+              - "'type filter hook prerouting priority mangle; policy accept;' in _rules"
+              - "'iifname != \"lo\" fib daddr type local udp dport 5300 counter drop\\n' in _rules"
+              - "(_rules | regex_findall('(?m)^\\s*(?!#)[^#]*hook (\\w+)') | unique) == ['prerouting']"
+              - "'log' not in (_rules | regex_replace('(?m)^#.*$', ''))"
+              - "('ExecStart=/usr/sbin/nft -f ' ~ freesocks_dns_redirect_file) in _unit"
+              - "'Before=network-pre.target docker.service' in _unit"
+              - "'After=local-fs.target nftables.service' in _unit"
+              - "'PartOf=nftables.service' in _unit"
+              - "'WantedBy=multi-user.target nftables.service' in _unit"
+              - "'ExecStop' not in _unit"
+            success_msg: "one transaction, only traffic from outside, nothing logged, loaded before Docker."
+          vars:
+            _rules: "{{ lookup('file', _dir ~ '/dns-redirect.nft') }}\n"
+            _unit: "{{ lookup('file', _dir ~ '/freesocks-dns-redirect.service') }}"
+        - name: (t) look for the real nft and passwordless sudo
+          shell: test -x /usr/sbin/nft && sudo -n true
+          register: _nft_here
+          changed_when: false
+          failed_when: false
+        - name: (t) check the ruleset with nft -c
+          command: sudo -n /usr/sbin/nft -c -f {{ _dir }}/dns-redirect.nft
+          changed_when: false
+          when: _nft_here.rc == 0
+
+        # (s)
+        - name: (s) the defaults, the order and the wipe
+          assert:
+            that:
+              - _defaults.freesocks_dns_redirect_file == '/etc/freesocks/dns-redirect.nft'
+              - _defaults.freesocks_dns_redirect_unit == 'freesocks-dns-redirect.service'
+              - _defaults.freesocks_dns_redirect_unit_dir == '/etc/systemd/system'
+              # read after the front's drop-in, which may set the same key
+              - (_defaults.freesocks_dns_redirect_sysctl_file | basename) > (_defaults.remnawave_front_sysctl_file | basename)
+              # after the node and the resolver, before the report
+              - _main.find('setup/dns_redirect.yml') > _main.find('setup/remnawave.yml')
+              - _main.find('setup/dns_redirect.yml') > _main.find('setup/resolver.yml')
+              - _main.find('setup/dns_redirect.yml') < _main.find('providers/fcp/applied.yml')
+              - _main.find('setup/dns_redirect_absent.yml') > 0
+              - _wipe.find('setup/dns_redirect_absent.yml') > 0
+              - _wipe.find('setup/dns_redirect_absent.yml') < _wipe.find('Tell FCP the machine is wiped')
+            success_msg: "after the node and the resolver, before the report; wiped."
+          vars:
+            _defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
+            _main: "{{ lookup('file', playbook_dir ~ '/../tasks/main.yml') }}"
+            _wipe: "{{ lookup('file', playbook_dir ~ '/../tasks/providers/fcp/wipe.yml') }}"
+      always:
+        - name: Remove the fake host
+          file:
+            path: "{{ _dir }}"
+            state: absent
+
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _port: 8840
+    _mock: "http://127.0.0.1:8840"
+    fcp_api_url: "http://127.0.0.1:8840"
+    fcp_api_token: "fsv1_test_token_for_the_mock"
+    fcp_remnawave_panel_slug: "panel-a"
+    fcp_role_contract_version: 2
+    fcp_registration_retries: 3
+    fcp_registration_delay: 0
+    fcp_wait_machine_ready: false
+    fcp_firewall_backend: none
+    fcp_firewall_assume_open: true
+    node_mode: privacy-reality
+    node_name: "amber-otter-cove"
+    node_machine_name: ""
+    node_label: ""
+    node_origin_hostname: ""
+    remnawave_node_install_dir: "{{ playbook_dir }}/.dns-redirect"
+    _fcp_become: false
+    remnawave_node_address_effective: "100.100.64.8"
+    _public_v4: "203.0.113.11"
+    _public_v6: ""
+  tasks:
+    - name: Start the mock FCP
+      command: python3 {{ playbook_dir }}/mock_fcp.py {{ _port }}
+      async: 600
+      poll: 0
+
+    - name: Wait for the mock
+      uri:
+        url: "{{ _mock }}/__state"
+        status_code: 200
+      register: _up
+      until: _up.status == 200
+      retries: 20
+      delay: 1
+
+    - block:
+        - name: Create the install dir for the persisted revision
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: directory
+
+        # Facts outlive the play: the first one's report is set again per case.
+        - name: (m) enroll, bootstrap and report
+          include_tasks: dns_redirect_report_case.yml
+          loop:
+            - {label: "null", asked: {}, handled: null, kept: null, report: null}
+            - {label: "asked, not handled", asked: {port: 5300}, handled: null, kept: {port: 5300}, report: {ready: false, port: 5300}}
+            - {label: "ready", asked: {port: 5300}, handled: {ready: true, port: 5300}, kept: {port: 5300}, report: {ready: true, port: 5300}}
+            - {label: "not ready", asked: {port: 5300}, handled: {ready: false, port: 5300}, kept: {port: 5300}, report: {ready: false, port: 5300}}
+            - {label: "another port was handled", asked: {port: 5301}, handled: {ready: true, port: 5300}, kept: {port: 5301}, report: {ready: false, port: 5301}}
+            - {label: "no longer asked", asked: {}, handled: {ready: true, port: 5300}, kept: null, report: null}
+            - {label: "an FCP without the key", scenario: old_fcp, asked: {port: 5300}, handled: null, kept: null, report: null}
+          loop_control:
+            loop_var: _m
+
+        - name: (m) a malformed report
+          uri:
+            url: "{{ _mock }}/api/v1/admin/servers/panel-a/nodes/by-name/amber-otter-cove/applied"
+            method: POST
+            headers: { Authorization: "Bearer {{ fcp_api_token }}" }
+            body_format: json
+            body: { appliedRevision: 1, nodeStarted: true, dnsRedirect: { ready: "yes", port: 5300 } }
+            status_code: [400]
+            return_content: yes
+          register: _bad
+        - name: (m) refused
+          assert:
+            that:
+              - _bad.json.error.code == 'validation'
+            success_msg: "a malformed dnsRedirect is refused."
+      always:
+        - name: Stop the mock
+          shell: "pkill -f '[m]ock_fcp.py {{ _port }}' || true"
+        - name: Remove the install dir
+          file:
+            path: "{{ remnawave_node_install_dir }}"
+            state: absent

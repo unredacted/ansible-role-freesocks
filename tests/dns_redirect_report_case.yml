@@ -1,0 +1,43 @@
+---
+# tests/dns_redirect_report_case.yml - one case of test_dns_redirect.yml (m):
+# FCP asks (or not), the run handled it (or not), and what the report then says.
+- name: "(m) {{ _m.label }}: what FCP answers"
+  uri:
+    url: "{{ _mock }}/{{ item.hook }}"
+    method: POST
+    body_format: json
+    body: "{{ item.body }}"
+  loop:
+    - {hook: __scenario, body: {name: "{{ _m.scenario | default('plain') }}"}}
+    - {hook: __dns_redirect, body: "{{ _m.asked }}"}
+
+- name: "(m) {{ _m.label }}: what the run did"
+  set_fact:
+    _dns_redirect_report: "{{ _m.handled }}"
+
+- name: "(m) {{ _m.label }}: bootstrap"
+  include_role:
+    name: ansible-role-freesocks
+    tasks_from: providers/fcp/register_node.yml
+
+- name: "(m) {{ _m.label }}: report"
+  include_role:
+    name: ansible-role-freesocks
+    tasks_from: providers/fcp/applied.yml
+
+- name: "(m) {{ _m.label }}: read the mock"
+  uri:
+    url: "{{ _mock }}/__state"
+    return_content: yes
+  register: _state
+
+- name: "(m) {{ _m.label }}: assert the key kept and the report"
+  assert:
+    that:
+      - (_fcp_bootstrap.dnsRedirect is mapping) == (_m.kept is mapping)
+      - _m.kept is not mapping or _fcp_bootstrap.dnsRedirect.port | int == _m.kept.port | int
+      # read in place: 2.14 makes an empty string of a null that goes through vars
+      - _state.json.applied_reports[-1].dnsRedirect == _m.report
+      - _m.report is none or _state.json.applied_reports[-1].dnsRedirect.ready is boolean
+      - _m.report is none or _state.json.applied_reports[-1].dnsRedirect.port is number
+    success_msg: "{{ _m.label }}: {{ _state.json.applied_reports[-1].dnsRedirect | to_json }}"

@@ -15,7 +15,8 @@
 #
 # What it cannot know without the bootstrap answer (which FCP serves with the
 # node secret, so a preview never asks for it): the exact front routes, and
-# whether FCP asks this node for WARP egress. It says so where it matters.
+# whether FCP asks this node for WARP egress or the DNS redirect. It says so
+# where it matters.
 
 - name: Look at the machine (read only)
   include_tasks: takeover/inspect.yml
@@ -368,6 +369,8 @@
                        'warp': freesocks_warp_egress, 'warp_package': freesocks_warp_package,
                        'router_ports': [freesocks_router_port_min | int, freesocks_router_port_max | int],
                        'router_sysctl_file': freesocks_router_sysctl_file,
+                       'xray': remnawave_node_xray_version | default('', true) | string,
+                       'xray_dir': remnawave_node_xray_dir,
                        'secret_days': remnawave_node_secret_min_days | int},
           'problems': _takeover_problems}
          | fcp_takeover_report }}

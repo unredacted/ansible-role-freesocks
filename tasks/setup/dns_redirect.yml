@@ -1,0 +1,200 @@
+---
+# tasks/setup/dns_redirect.yml - public UDP/53 to the port FCP named
+# (`dnsRedirect: {port}` in the bootstrap answer; FCP's DNS tunnel, a VLESS
+# inbound carried in DNS queries, listens there).
+#
+#   1. Who holds UDP 53 already: another program on any address but loopback
+#      keeps the redirect off (it would lose its queries). The node-local
+#      resolver listens on loopback only and is never touched.
+#   2. The connection-tracking table, raised only: every query from another
+#      source port is an entry of its own, and a full table drops new
+#      connections of every kind.
+#   3. An nftables table of the role's own (inet freesocks_dns_redirect),
+#      replaced in one transaction, loaded now and at every boot by
+#      freesocks_dns_redirect_unit, and read back.
+#
+# Publishes _dns_redirect_report {ready, port} (providers/fcp/applied.yml).
+# Ready says the redirect is in place, NOT that anything listens on the port:
+# FCP adds the inbound only once the node reported ready. Whatever goes wrong
+# here is reported as not ready, with the redirect taken down, and the run
+# goes on.
+
+- name: Read who listens on port 53
+  command: ss -Hlntup
+  register: _dns_redirect_ss
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Take the port and the listeners
+  set_fact:
+    _dns_redirect_port: "{{ _fcp_bootstrap.dnsRedirect | dns_redirect_port }}"
+    _dns_redirect_held: >-
+      {{ (_dns_redirect_ss.stdout_lines | default([]) | dns_redirect_holders)
+         if _dns_redirect_ss.rc | default(1) == 0 else {'ok': false, 'holders': []} }}
+    _dns_redirect_failed: ""
+
+# Privileged ports are other transports' (443/udp is Hysteria 2's): what is
+# sent straight to the port is dropped, so one of those would be cut off.
+- name: Settle whether the redirect can be set up
+  set_fact:
+    _dns_redirect_report: "{{ {'ready': false, 'port': _dns_redirect_port | int} }}"
+    _dns_redirect_refused: >-
+      {{ 'FCP named no port from 1024 to 65535'
+           if (_dns_redirect_port | int) < 1024
+         else 'the listeners on port 53 could not be read'
+           if not (_dns_redirect_held.ok | bool)
+         else ('UDP 53 is held by ' ~ (_dns_redirect_held.holders | join(', ')))
+           if (_dns_redirect_held.holders | length > 0)
+         else '' }}
+
+- name: Redirect public DNS queries
+  when: _dns_redirect_refused | length == 0
+  become: "{{ _fcp_become | default(true) }}"
+  block:
+    - name: Look for the nft command
+      shell: command -v nft
+      register: _dns_redirect_nft
+      changed_when: false
+      failed_when: false
+
+    - name: Install nftables (the nft command)
+      apt:
+        name: nftables
+        state: present
+      when: _dns_redirect_nft.rc != 0
+
+    # --- connection tracking ---------------------------------------------------
+    # The limit exists only while the module is loaded, at boot too: the
+    # drop-in would otherwise be read before anything loads it.
+    - name: Load connection tracking
+      command: modprobe nf_conntrack
+      changed_when: false
+      failed_when: false
+
+    - name: Read the connection-tracking limit
+      command: sysctl -n net.netfilter.nf_conntrack_max
+      register: _dns_redirect_conntrack_now
+      changed_when: false
+
+    - name: Work out the connection-tracking limit
+      set_fact:
+        _dns_redirect_conntrack: >-
+          {{ [_dns_redirect_conntrack_now.stdout | int,
+              (ansible_memtotal_mb | int) * (freesocks_dns_redirect_conntrack_per_mb | int)] | max }}
+
+    - name: Load connection tracking at boot
+      copy:
+        content: "# Managed by ansible-role-freesocks (the DNS redirect).\nnf_conntrack\n"
+        dest: "{{ freesocks_dns_redirect_modules_file }}"
+        mode: '0644'
+
+    - name: Write the connection-tracking limit
+      copy:
+        content: |
+          # Managed by ansible-role-freesocks: the connection-tracking table of a
+          # node with the DNS redirect. Raised only; edits are overwritten.
+          net.netfilter.nf_conntrack_max = {{ _dns_redirect_conntrack }}
+        dest: "{{ freesocks_dns_redirect_sysctl_file }}"
+        mode: '0644'
+
+    - name: Apply the connection-tracking limit
+      command: sysctl -p {{ freesocks_dns_redirect_sysctl_file }}
+      when: (_dns_redirect_conntrack | int) != (_dns_redirect_conntrack_now.stdout | int)
+
+    # --- the redirect ------------------------------------------------------------
+    - name: Ensure the ruleset's directory
+      file:
+        path: "{{ freesocks_dns_redirect_file | dirname }}"
+        state: directory
+        mode: '0755'
+
+    - name: Write the redirect's ruleset
+      template:
+        src: dns_redirect/dns-redirect.nft.j2
+        dest: "{{ freesocks_dns_redirect_file }}"
+        mode: '0644'
+        validate: "nft -c -f %s"
+      register: _dns_redirect_ruleset
+
+    - name: Write the redirect's unit
+      template:
+        src: dns_redirect/freesocks-dns-redirect.service.j2
+        dest: "{{ freesocks_dns_redirect_unit_dir }}/{{ freesocks_dns_redirect_unit }}"
+        mode: '0644'
+      register: _dns_redirect_unit_file
+
+    - name: Read the new unit
+      command: systemctl daemon-reload
+      when: _dns_redirect_unit_file is changed
+
+    - name: Look at whether the unit is enabled
+      command: systemctl is-enabled {{ freesocks_dns_redirect_unit }}
+      register: _dns_redirect_enabled
+      changed_when: false
+      failed_when: false
+
+    - name: Load the redirect at every boot
+      command: systemctl enable {{ freesocks_dns_redirect_unit }}
+      when: _dns_redirect_enabled.stdout | trim != 'enabled'
+
+    # The unit stays "active" after it ran, so the live table decides: one
+    # that went away since (a `nft flush ruleset`) is loaded again.
+    - name: Look at whether the unit ran
+      command: systemctl is-active {{ freesocks_dns_redirect_unit }}
+      register: _dns_redirect_active
+      changed_when: false
+      failed_when: false
+
+    - name: Read the live redirect before loading it
+      command: nft list table inet freesocks_dns_redirect
+      register: _dns_redirect_before
+      changed_when: false
+      failed_when: false
+
+    - name: Load the redirect now
+      command: systemctl restart {{ freesocks_dns_redirect_unit }}
+      when: >-
+        _dns_redirect_ruleset is changed
+        or _dns_redirect_unit_file is changed
+        or _dns_redirect_active.stdout | trim != 'active'
+        or not (_dns_redirect_before.stdout | default('') | dns_redirect_live(_dns_redirect_port))
+
+    - name: Read the live redirect
+      command: nft list table inet freesocks_dns_redirect
+      register: _dns_redirect_table
+      changed_when: false
+
+    - name: Check the live redirect
+      assert:
+        that:
+          - _dns_redirect_table.stdout | dns_redirect_live(_dns_redirect_port)
+        fail_msg: "the live table inet freesocks_dns_redirect does not hold the redirect to UDP {{ _dns_redirect_port }}"
+        quiet: true
+
+    - name: Report the redirect ready
+      set_fact:
+        _dns_redirect_report: "{{ {'ready': true, 'port': _dns_redirect_port | int} }}"
+  rescue:
+    - name: Keep what went wrong
+      set_fact:
+        _dns_redirect_failed: >-
+          {{ ansible_failed_task.name | default('a step') }}:
+          {{ (ansible_failed_result.stderr | default('', true) or ansible_failed_result.msg | default('failed', true))
+             | string | trim | truncate(300) }}
+
+- name: Say where public DNS queries go
+  debug:
+    msg: >-
+      {% if _dns_redirect_report.ready | bool -%}
+      Public UDP 53 goes to UDP {{ _dns_redirect_port }}; loopback and outgoing DNS are as they were.
+      {%- else -%}
+      FCP asked {{ node_name }} to redirect public UDP 53, and the report says it is not ready:
+      {{ _dns_redirect_refused or _dns_redirect_failed }}.
+      {%- endif %}
+
+# What the report says is what the machine does: no half-made redirect, and no
+# earlier one that FCP no longer counts on.
+- name: Take the redirect down (not ready)
+  include_tasks: setup/dns_redirect_absent.yml
+  when: not (_dns_redirect_report.ready | bool)

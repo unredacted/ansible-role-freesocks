@@ -229,6 +229,7 @@
   loop:
     - "{{ remnawave_node_install_dir }}/docker-compose.yml"
     - "{{ remnawave_node_install_dir }}/.applied_revision"
+    - "{{ remnawave_node_xray_dir }}"
     - "{{ remnawave_log_dir }}"
     - /etc/logrotate.d/remnanode
     - /etc/caddy/Caddyfile
@@ -281,6 +282,11 @@
           a port nothing listens on any more. Remove it by hand if you wish:
           systemctl disable --now {{ remnawave_node_api_guard_unit }};
           nft delete table inet freesocks_node_api.
+
+# Nothing listens behind the DNS redirect any more. A failure is said, and the
+# wipe goes on.
+- name: Take the DNS redirect down
+  include_tasks: setup/dns_redirect_absent.yml
 
 - name: Tell FCP the machine is wiped
   uri:

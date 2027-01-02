@@ -19,7 +19,9 @@
 #                      an FCP that predates the firewall acknowledgement, and
 #                      egress: {warp: {port}} for a Freedom node FCP provisions
 #                      WARP egress on, none otherwise (or from an FCP that
-#                      predates egress routes)
+#                      predates egress routes), and
+#                      dnsRedirect: {port} for a node FCP wants public UDP/53
+#                      redirected on (setup/dns_redirect.yml), none otherwise
 #   remnawave_panel_secret_key   (no_log)
 
 - name: Set the FCP node URL
@@ -211,6 +213,8 @@
                         if (_fcp_boot.json.firewall is defined and _fcp_boot.json.firewall is mapping) else none),
            'egress': (_fcp_boot.json.egress
                       if (_fcp_boot.json.egress is defined and _fcp_boot.json.egress is mapping) else none),
+           'dnsRedirect': (_fcp_boot.json.dnsRedirect
+                           if (_fcp_boot.json.dnsRedirect is defined and _fcp_boot.json.dnsRedirect is mapping) else none),
          } }}
     remnawave_panel_secret_key: "{{ _fcp_boot.json.secretKey }}"
     cacheable: false

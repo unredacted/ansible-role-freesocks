@@ -1,0 +1,258 @@
+---
+# tests/test_node_xray.yml
+#
+# Offline test of the role's own Xray (remnawave_node_xray_version,
+# tasks/setup/node_xray*.yml, the compose template). A local web server stands
+# in for the release page; its "xray" is a shell script that answers `version`.
+#   (c) the compose file: without a version not one line differs from a
+#       template that never heard of it, with one it gains the read-only mount
+#       and nothing else, and docker compose reads a change;
+#   (a) a release is downloaded, checked, and only `xray` is put in place, for
+#       each architecture; (a2) again: nothing is downloaded;
+#   (b) another SHA-256, (b2) a binary of another version, (b3) one that does
+#       not run, (b4) an architecture without a pin: the run stops, nothing is
+#       put in place and the Xray already there is not touched;
+#   (d) the releases the node no longer runs are removed, the current one and
+#       anything else in the directory kept;
+#   (s) the structure: off by default, pinned for both architectures, in place
+#       before the compose file names it, cleaned only once the node is up.
+# Docker recreating the container is not covered here.
+#
+# Run: ansible-playbook tests/test_node_xray.yml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _port: 8841
+    _dir: "{{ playbook_dir }}/.node-xray"
+    _fcp_become: false
+    _node_xray_retry_delay: 0
+    remnawave_node_install_dir: "{{ playbook_dir }}/.node-xray/opt"
+    remnawave_node_xray_url: "http://127.0.0.1:8841"
+    _template: "{{ playbook_dir }}/../templates/remnanode-docker-compose.yml.j2"
+    _mount: "{{ remnawave_node_install_dir }}/xray/1.2.3/xray:/usr/local/bin/xray:ro"
+    # What the template renders with.
+    remnawave_node_image: "remnawave/node:3.4.6"
+    remnawave_node_port: 2222
+    remnawave_panel_secret_key: "c2VjcmV0LXBsYWNlaG9sZGVy"
+    remnawave_node_nftables_logging: false
+    remnawave_log_dir: "/var/log/remnanode"
+  tasks:
+    - block:
+        - name: Start from a clean directory
+          file:
+            path: "{{ _dir }}"
+            state: "{{ item }}"
+          loop: [absent, directory]
+
+        # v1.2.3 is good; v1.2.4 holds a binary that names 1.2.3; v1.2.5 one
+        # that does not run.
+        - name: Make the releases
+          command:
+            argv:
+              - python3
+              - -c
+              - |
+                import os, sys, zipfile
+                def xray(named, rc):
+                    return "#!/bin/sh\n[ \"$1\" = version ] || exit 2\necho 'Xray %s (Xray, Penetrates Everything.) abc (go1 linux)'\nexit %d\n" % (named, rc)
+                for v, named, rc in (("1.2.3", "1.2.3", 0), ("1.2.4", "1.2.3", 0), ("1.2.5", "1.2.5", 126)):
+                    d = os.path.join(sys.argv[1], "www", "v" + v)
+                    os.makedirs(d)
+                    for a in ("64", "arm64-v8a"):
+                        with zipfile.ZipFile(os.path.join(d, "Xray-linux-%s.zip" % a), "w") as z:
+                            z.writestr("README.md", "readme " + a)
+                            z.writestr("geoip.dat", "geo")
+                            z.writestr("xray", xray(named, rc))
+              - "{{ _dir }}"
+
+        - name: Read their SHA-256
+          stat:
+            path: "{{ _dir }}/www/v{{ item.0 }}/Xray-linux-{{ item.1 }}.zip"
+            checksum_algorithm: sha256
+          loop: "{{ ['1.2.3', '1.2.4', '1.2.5'] | product(['64', 'arm64-v8a']) | list }}"
+          register: _sums
+
+        # 1.2.6 is pinned for amd64 alone, with a SHA-256 the file does not have.
+        - name: Pin them
+          set_fact:
+            remnawave_node_xray_releases: >-
+              {{ {'1.2.3': {'amd64': _s[0], 'arm64': _s[1]}, '1.2.4': {'amd64': _s[2], 'arm64': _s[3]},
+                  '1.2.5': {'amd64': _s[4], 'arm64': _s[5]}, '1.2.6': {'amd64': _s[0]}} }}
+          vars:
+            _s: "{{ _sums.results | map(attribute='stat.checksum') | list }}"
+
+        - name: The release whose SHA-256 is another's
+          copy:
+            src: "{{ _dir }}/www/v1.2.5/"
+            dest: "{{ _dir }}/www/v1.2.6/"
+            remote_src: true
+
+        - name: Serve them
+          shell: "exec python3 -m http.server {{ _port }} --bind 127.0.0.1 --directory {{ _dir | quote }}/www 2> {{ _dir | quote }}/www.log"
+          async: 600
+          poll: 0
+
+        - name: Wait for the server
+          wait_for:
+            host: 127.0.0.1
+            port: "{{ _port }}"
+            timeout: 20
+
+        # (a)
+        - name: (a) put Xray in place on each architecture
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/node_xray.yml
+          vars:
+            remnawave_node_xray_version: "1.2.3"
+            ansible_architecture: "{{ _machine.arch }}"
+            remnawave_node_xray_dir: "{{ _dir }}/{{ _machine.dir }}"
+          loop:
+            - {arch: aarch64, dir: arm}
+            - {arch: x86_64, dir: opt/xray}
+          loop_control:
+            loop_var: _machine
+
+        - name: (a) what is there
+          find:
+            paths: ["{{ _dir }}/arm", "{{ _dir }}/opt/xray"]
+            recurse: true
+            hidden: true
+            file_type: any
+          register: _a_found
+        - name: (a) what was asked for
+          slurp:
+            src: "{{ _dir }}/www.log"
+          register: _a_log
+        - name: (a) the binary alone, executable, each architecture's own zip
+          assert:
+            that:
+              - "(_a_found.files | map(attribute='path') | map('regex_replace', '^.*/[.]node-xray/', '') | sort) == ['arm/1.2.3', 'arm/1.2.3/xray', 'opt/xray/1.2.3', 'opt/xray/1.2.3/xray']"
+              - "(_a_found.files | selectattr('isreg') | map(attribute='mode') | unique | list) == ['0755']"
+              - "_gets == ['/v1.2.3/Xray-linux-arm64-v8a.zip', '/v1.2.3/Xray-linux-64.zip']"
+            success_msg: "checked, run once, and only xray put in place."
+          vars:
+            _gets: "{{ _a_log.content | b64decode | regex_findall('GET (\\S+) ') }}"
+
+        - name: (a2) again
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/node_xray.yml
+          vars:
+            remnawave_node_xray_version: "1.2.3"
+            ansible_architecture: x86_64
+        - name: (a2) read the server's log
+          slurp:
+            src: "{{ _dir }}/www.log"
+          register: _a2_log
+        - name: (a2) nothing was downloaded
+          assert:
+            that:
+              - _a2_log.content == _a_log.content
+            success_msg: "the one in place is kept."
+
+        # (b)
+        - name: (b) releases that must not go in place
+          include_tasks: node_xray_refused.yml
+          loop:
+            - {label: "(b) another SHA-256", version: "1.2.6", arch: x86_64, says: "checksum"}
+            - {label: "(b2) a binary of another version", version: "1.2.4", arch: x86_64, says: "names another version .Xray 1.2.3"}
+            - {label: "(b3) a binary that does not run", version: "1.2.5", arch: x86_64, says: "does not run here"}
+            - {label: "(b4) no pin for this architecture", version: "1.2.6", arch: aarch64, says: "no SHA-256 of Xray 1.2.6 for aarch64"}
+            - {label: "(b4) an architecture without a release", version: "1.2.3", arch: riscv64, says: "no SHA-256 of Xray 1.2.3 for riscv64"}
+          loop_control:
+            loop_var: _bad
+
+        # (c)
+        - name: (c) render without a version, with one, and from a template that has no Xray lines
+          set_fact:
+            _off: "{{ lookup('template', _template, template_vars={'remnawave_node_xray_version': ''}) }}"
+            _null: "{{ lookup('template', _template, template_vars={'remnawave_node_xray_version': none}) }}"
+            _on: "{{ lookup('template', _template, template_vars={'remnawave_node_xray_version': '1.2.3', 'remnawave_node_xray_dir': remnawave_node_install_dir ~ '/xray'}) }}"
+        - name: (c) the template without its Xray lines
+          command:
+            argv:
+              - python3
+              - -c
+              - |
+                import re, sys
+                text = open(sys.argv[1]).read()
+                text, n = re.subn("(?s)[{]% if remnawave_node_xray_version .*?[{]% endif %[}]\n", "", text)
+                assert n == 1, n
+                open(sys.argv[2], "w").write(text)
+              - "{{ _template }}"
+              - "{{ _dir }}/without.j2"
+        - name: (c) the compose file
+          assert:
+            that:
+              - "'/usr/local/bin/xray' not in lookup('file', _dir ~ '/without.j2')"
+              - _off == lookup('template', _dir ~ '/without.j2')
+              - _null == _off
+              - "'/usr/local/bin/xray' not in _off"
+              - _on.startswith(_off)
+              - "(_on | from_yaml).services.remnanode.volumes == (_off | from_yaml).services.remnanode.volumes + [_mount]"
+              - (_on | fcp_compose_digest) != (_off | fcp_compose_digest)
+            success_msg: "no version: the file as it always was; a version: one read-only mount more."
+
+        # (d)
+        - name: (d) an older release and something else beside the current one
+          file:
+            path: "{{ remnawave_node_install_dir }}/xray/{{ item }}"
+            state: directory
+          loop: ["1.1.9", "notes"]
+        - name: (d) clean up
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/node_xray_clean.yml
+          vars:
+            remnawave_node_xray_version: "1.2.3"
+        - name: (d) what is left
+          command: ls {{ remnawave_node_install_dir }}/xray
+          register: _d_left
+          changed_when: false
+        - name: (d) clean up once the version is emptied
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/node_xray_clean.yml
+        - name: (d) what is left then
+          command: ls {{ remnawave_node_install_dir }}/xray
+          register: _d_left2
+          changed_when: false
+        - name: (d) on a machine that never had one
+          include_role:
+            name: ansible-role-freesocks
+            tasks_from: setup/node_xray_clean.yml
+          vars:
+            remnawave_node_xray_dir: "{{ _dir }}/never"
+        - name: (d) only the releases no longer run are gone
+          assert:
+            that:
+              - _d_left.stdout_lines == ['1.2.3', 'notes']
+              - _d_left2.stdout_lines == ['notes']
+            success_msg: "releases the node no longer runs are removed, nothing else."
+
+        # (s)
+        - name: (s) the defaults and the order
+          assert:
+            that:
+              - _defaults.remnawave_node_xray_version == ''
+              - "'26.12.31' in _pins"
+              - _pins.values() | map('dictsort') | map('map', 'first') | map('list') | unique | list == [['amd64', 'arm64']]
+              - _pins.values() | map('dictsort') | map('map', 'last') | map('list') | flatten | reject('match', '^[0-9a-f]{64}$') | list == []
+              - _setup.find('setup/node_xray.yml') > 0
+              - _setup.find('setup/node_xray.yml') < _setup.find('setup/remnanode_compose.yml')
+              - _setup.find('setup/node_xray_clean.yml') > _setup.find('Wait for the node port to open')
+              - "'remnawave_node_xray_dir' in lookup('file', playbook_dir ~ '/../tasks/providers/fcp/wipe.yml')"
+            success_msg: "off by default, pinned for both architectures, before the compose file, cleaned last."
+          vars:
+            _defaults: "{{ lookup('file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
+            _pins: "{{ _defaults.remnawave_node_xray_releases }}"
+            _setup: "{{ lookup('file', playbook_dir ~ '/../tasks/setup/remnawave.yml') }}"
+      always:
+        - name: Stop the server
+          shell: "pkill -f '[h]ttp.server {{ _port }} ' || true"
+        - name: Clean up
+          file:
+            path: "{{ _dir }}"
+            state: absent

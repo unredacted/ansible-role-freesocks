@@ -1,0 +1,111 @@
+---
+# tasks/setup/node_xray.yml - the role's own Xray for the node container
+# (remnawave_node_xray_version), mounted read-only over the image's
+# (templates/remnanode-docker-compose.yml.j2). Included before the compose file
+# is written: whatever fails here stops the run with the node left as it runs.
+#
+# The official XTLS release zip, checked against the SHA-256 pinned in
+# remnawave_node_xray_releases; only `xray` is taken out of it (the image's own
+# geoip and geosite files stay). The binary must run and name its version
+# before it goes to its place, one directory per version, so the one a running
+# container has mounted is never written over.
+
+- name: Settle which Xray release this machine takes
+  set_fact:
+    _node_xray_arch: >-
+      {{ {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}[ansible_architecture]
+         | default('') }}
+    _node_xray_bin: "{{ remnawave_node_xray_dir }}/{{ remnawave_node_xray_version }}/xray"
+    _node_xray_tmp: "{{ remnawave_node_xray_dir }}/.download"
+
+- name: Assert there is a pinned Xray for this machine
+  assert:
+    that:
+      - _node_xray_arch | length > 0
+      - (remnawave_node_xray_releases[remnawave_node_xray_version][_node_xray_arch] | default('')) is match('^[0-9a-f]{64}$')
+    fail_msg: >-
+      remnawave_node_xray_releases has no SHA-256 of Xray {{ remnawave_node_xray_version }} for
+      {{ ansible_architecture }}. The node was left as it runs.
+    quiet: true
+
+- name: Look at the Xray an earlier run put in place
+  command: "{{ _node_xray_bin }} version"
+  register: _node_xray_there
+  changed_when: false
+  failed_when: false
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Fetch Xray and put it in place
+  when: (_node_xray_there.stdout | default('')) is not match('Xray ' ~ (remnawave_node_xray_version | regex_escape) ~ ' ')
+  become: "{{ _fcp_become | default(true) }}"
+  block:
+    - name: Start from an empty download directory
+      file:
+        path: "{{ _node_xray_tmp }}"
+        state: "{{ item }}"
+        mode: '0700'
+      loop: [absent, directory]
+
+    - name: Download the Xray release and check its SHA-256
+      get_url:
+        url: "{{ remnawave_node_xray_url }}/v{{ remnawave_node_xray_version }}/Xray-linux-{{ {'amd64': '64', 'arm64': 'arm64-v8a'}[_node_xray_arch] }}.zip"
+        dest: "{{ _node_xray_tmp }}/xray.zip"
+        checksum: "sha256:{{ remnawave_node_xray_releases[remnawave_node_xray_version][_node_xray_arch] }}"
+        mode: '0600'
+        timeout: 60
+      register: _node_xray_download
+      until: _node_xray_download is succeeded
+      retries: 3
+      delay: "{{ _node_xray_retry_delay | default(5) | int }}"
+
+    # Python's zipfile: every node has it, unzip it may not.
+    - name: Take xray out of the release, and nothing else
+      command:
+        argv:
+          - python3
+          - -I
+          - -c
+          - "import shutil, sys, zipfile; shutil.copyfileobj(zipfile.ZipFile(sys.argv[1]).open('xray'), open(sys.argv[2], 'wb'))"
+          - "{{ _node_xray_tmp }}/xray.zip"
+          - "{{ _node_xray_tmp }}/xray"
+
+    - name: Make it executable
+      file:
+        path: "{{ _node_xray_tmp }}/xray"
+        mode: '0755'
+
+    - name: Run it before the node does
+      command: "{{ _node_xray_tmp }}/xray version"
+      register: _node_xray_new
+      changed_when: false
+      failed_when: false
+
+    - name: Stop on an Xray that does not run or is another version
+      assert:
+        that:
+          - _node_xray_new.rc | default(1) == 0
+          - (_node_xray_new.stdout | default('')) is match('Xray ' ~ (remnawave_node_xray_version | regex_escape) ~ ' ')
+        fail_msg: >-
+          The Xray downloaded for {{ remnawave_node_xray_version }} does not run here or names another
+          version ({{ ((_node_xray_new.stdout | default('', true)) or (_node_xray_new.stderr | default('', true))
+                       or (_node_xray_new.msg | default('no answer'))) | trim | truncate(200) }}).
+          The node was left as it runs.
+        quiet: true
+
+    - name: Make the version's directory
+      file:
+        path: "{{ _node_xray_bin | dirname }}"
+        state: directory
+        mode: '0755'
+
+    - name: Put Xray in place
+      copy:
+        src: "{{ _node_xray_tmp }}/xray"
+        dest: "{{ _node_xray_bin }}"
+        remote_src: true
+        mode: '0755'
+  always:
+    - name: Remove the download
+      file:
+        path: "{{ _node_xray_tmp }}"
+        state: absent
