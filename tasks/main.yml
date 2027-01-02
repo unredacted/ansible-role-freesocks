@@ -106,7 +106,9 @@
       a release in remnawave_node_xray_releases (got '{{ _v }}')
   vars:
     _v: "{{ remnawave_node_xray_version | string }}"
-  when: remnawave_node_xray_version | default('', true) | string | length > 0
+  when:
+    - operation_mode != 'wipe'
+    - remnawave_node_xray_version | default('', true) | string | length > 0
 
 - name: Validate the takeover preview switch
   assert:
