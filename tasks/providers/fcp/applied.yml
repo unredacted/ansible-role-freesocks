@@ -25,6 +25,12 @@
 # FCP points Xray at it only once every node of the backend reported ready at
 # its current revision. Left out when the run did not handle it.
 #
+# `dnsRedirect: {ready, port}`, where FCP asked for it (`dnsRedirect` in the
+# bootstrap answer): public UDP/53 goes to that port (setup/dns_redirect.yml).
+# Ready false when it could not be set up or this run did not handle it. It
+# says nothing about what listens there: FCP adds the inbound afterwards. Left
+# out only when FCP named no port at all (there is none to report).
+#
 # `routerPortsFree`: the ports of FCP's cover-site router range nothing
 # listens on (setup/router_ports.yml), sorted. FCP turns a router on only once
 # every role-run node of the profile reported its port free at its current
@@ -80,6 +86,13 @@
                        and _fcp_bootstrap.egress.warp is defined and _fcp_bootstrap.egress.warp is mapping) else {})
          | combine({'nodeResolver': {'ready': _resolver_report.ready | bool, 'port': _resolver_report.port | int}}
                    if (_resolver_report is defined and _resolver_report is mapping) else {})
+         | combine({'dnsRedirect': {
+                      'ready': (_dns_redirect_report is defined and _dns_redirect_report is mapping
+                                and (_dns_redirect_report.ready | bool)
+                                and (_dns_redirect_report.port | int) == (_fcp_bootstrap.dnsRedirect | dns_redirect_port | int)),
+                      'port': _fcp_bootstrap.dnsRedirect | dns_redirect_port | int}}
+                   if (_fcp_bootstrap.dnsRedirect is defined and _fcp_bootstrap.dnsRedirect is mapping
+                       and (_fcp_bootstrap.dnsRedirect | dns_redirect_port | int) > 0) else {})
          | combine({'routerPortsFree': _router_ports_scan.free | map('int') | sort}
                    if (_router_ports_scan is defined and _router_ports_scan is mapping
                        and (_router_ports_scan.ok | bool)) else {}) }}

@@ -247,6 +247,27 @@ node_sysctl_previous_file: "/etc/sysctl.d/60-freesocks-node.previous"
 # the new image and the container is recreated (members reconnect; there is no
 # automatic rollback, so move one node at a time and watch it come back).
 remnawave_node_image: "remnawave/node:3.4.6"
+# The node's own Xray, when the image's is too old for a transport (FCP's DNS
+# tunnel needs 26.12.22 or later). Empty: the image's, and the compose file
+# renders exactly as it does without this setting. A version listed in
+# remnawave_node_xray_releases: the role downloads that official XTLS release,
+# checks its SHA-256, runs it once and mounts it read-only over the image's
+# (setup/node_xray.yml). Set it per node, never for a whole fleet at once:
+# setting, changing or emptying it recreates the container, which drops every
+# open session once. EVERY transport of the node then runs on that Xray.
+remnawave_node_xray_version: ""
+# The releases it may name: the SHA-256 of Xray-linux-64.zip (amd64) and
+# Xray-linux-arm64-v8a.zip (arm64) on the release page. image-scan.yml scans
+# each one. The image's own CUSTOM_CORE_URL is not used: it checks nothing and
+# deletes the old Xray before it downloads.
+remnawave_node_xray_releases:
+  "26.12.31":
+    amd64: 0bbcb82064445b3bac014f36769a5edb0450572648663980b37348c4ecd2b6dd
+    arm64: 4ec39fc76592cc756f213157852600e2b973721367f84cae63015ddffa8b3b03
+# Where the releases are (<url>/v<version>/<zip>): a mirror serves the same
+# bytes or is refused.
+remnawave_node_xray_url: "https://github.com/XTLS/Xray-core/releases/download"
+remnawave_node_xray_dir: "{{ remnawave_node_install_dir }}/xray"
 remnawave_node_install_dir: "/opt/remnanode"
 remnawave_log_dir: "/var/log/remnanode"
 # The 3.x node's nftables plugins log client IPs by default: kept OFF (no-log posture).
@@ -500,6 +521,25 @@ freesocks_node_resolver_private_addresses:
 freesocks_node_resolver_probe_name: example.com
 freesocks_node_resolver_probe_tries: 6
 freesocks_node_resolver_probe_delay: 5
+
+# --- Public DNS redirect (tasks/setup/dns_redirect.yml) -------------------------
+# Where FCP's bootstrap answer carries `dnsRedirect: {port}`, DNS queries sent to
+# the machine from outside (UDP 53, IPv4 and IPv6) go to that port, where the
+# node's DNS tunnel listens, by an nftables table of the role's own (inet
+# freesocks_dns_redirect, loaded at boot by the unit). Loopback and outgoing DNS
+# are not touched; what is sent straight to the port is dropped. Never set up
+# where another program holds UDP 53 on any address but loopback. The applied
+# report answers `dnsRedirect: {ready, port}`. Taken down where FCP stops asking.
+freesocks_dns_redirect_file: /etc/freesocks/dns-redirect.nft
+freesocks_dns_redirect_unit: freesocks-dns-redirect.service
+freesocks_dns_redirect_unit_dir: /etc/systemd/system
+# Connection-tracking entries per MiB of RAM on such a node (raised only): each
+# query from another source port takes an entry. The drop-in is read after the
+# front's (61), which may set the same key; the modules file has connection
+# tracking loaded before sysctl runs at boot.
+freesocks_dns_redirect_conntrack_per_mb: 64
+freesocks_dns_redirect_sysctl_file: /etc/sysctl.d/64-freesocks-dns-redirect.conf
+freesocks_dns_redirect_modules_file: /etc/modules-load.d/freesocks-dns-redirect.conf
 
 # --- FCP's cover-site router ports ------------------------------------------------
 # FCP's per-name REALITY cover-site router binds a loopback port of this range

@@ -325,6 +325,9 @@
               - _r is search('Packages. would install expect[.]')
               - _r is search('nginx RESTARTS once, so its open sessions drop once. the role.s unit drop-in /etc/systemd/system/nginx.service.d/freesocks.conf is written')
               - _r is search('WARP egress. decided by FCP.s bootstrap answer')
+              - _r is search("DNS redirect. decided by FCP's bootstrap answer")
+              - _r is not search('Xray. the role')
+              - _r is not search('/usr/local/bin/xray')
               - _r is search('Nothing stops the real run')
             fail_msg: "{{ _takeover_report }}"
             success_msg: "the report names the compose, container, firewall, front, kernel, package and WARP changes."

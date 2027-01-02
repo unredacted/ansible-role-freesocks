@@ -1,0 +1,65 @@
+---
+# tests/dns_redirect_case.yml - one run of test_dns_redirect.yml against the
+# fake host. _case: {host: what changes on the host first, asked: what FCP's
+# bootstrap answer carries as dnsRedirect (none: the take-down), refused: why
+# nothing may be set up (asserted here, for a loop of cases)}. Publishes _h
+# (the host afterwards), _did (the calls that change something) and _left (the
+# role's files that exist).
+- name: The host as the last case left it
+  slurp:
+    src: "{{ _state_file }}"
+  register: _case_host
+
+- name: Change it, and forget the calls
+  copy:
+    dest: "{{ _state_file }}"
+    content: >-
+      {{ (_case_host.content | b64decode | from_json) | combine(_case.host | default({})) | combine({'calls': []}) | to_nice_json }}
+
+- name: Set the redirect up
+  include_role:
+    name: ansible-role-freesocks
+    tasks_from: setup/dns_redirect.yml
+  vars:
+    _fcp_bootstrap: {dnsRedirect: "{{ _case.asked }}"}
+  when: _case.asked is defined
+
+- name: Take the redirect down
+  include_role:
+    name: ansible-role-freesocks
+    tasks_from: setup/dns_redirect_absent.yml
+  when: _case.asked is not defined
+
+- name: Read the host
+  slurp:
+    src: "{{ _state_file }}"
+  register: _case_host
+
+- name: Look for the role's files
+  stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ freesocks_dns_redirect_file }}"
+    - "{{ freesocks_dns_redirect_unit_dir }}/{{ freesocks_dns_redirect_unit }}"
+    - "{{ freesocks_dns_redirect_sysctl_file }}"
+    - "{{ freesocks_dns_redirect_modules_file }}"
+  register: _case_files
+
+- name: Keep what the case shows
+  set_fact:
+    _h: "{{ _case_host.content | b64decode | from_json }}"
+    _did: >-
+      {{ (_case_host.content | b64decode | from_json).calls
+         | select('search', '^(systemctl (restart|enable|disable|daemon-reload)|nft delete)') | list }}
+    _left: "{{ _case_files.results | selectattr('stat.exists') | map(attribute='item') | map('basename') | list }}"
+
+- name: Assert nothing was set up
+  assert:
+    that:
+      - not (_dns_redirect_report.ready | bool)
+      - _case.refused in _dns_redirect_refused
+      - _h.live == ''
+      - _left == []
+      - _did == []
+    success_msg: "{{ _case.refused }}: not ready, nothing set up."
+  when: _case.refused is defined

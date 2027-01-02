@@ -1,0 +1,54 @@
+---
+# tasks/setup/dns_redirect_absent.yml - no public DNS redirect on this machine:
+# FCP does not ask for one, it could not be set up (setup/dns_redirect.yml), or
+# the node is wiped. Takes an earlier run's live table, unit, ruleset and
+# connection-tracking files away; the kernel keeps the raised limit until the
+# next boot. A machine that never had one is not changed. A failure is said and
+# never stops the run.
+
+- name: Take an earlier run's DNS redirect down
+  become: "{{ _fcp_become | default(true) }}"
+  block:
+    - name: Delete the live redirect
+      shell: |
+        set -e
+        command -v nft >/dev/null 2>&1 || exit 0
+        if nft list table inet freesocks_dns_redirect >/dev/null 2>&1; then
+          nft delete table inet freesocks_dns_redirect
+          echo deleted
+        fi
+      args:
+        executable: /bin/bash
+      register: _dns_redirect_deleted
+      changed_when: "'deleted' in _dns_redirect_deleted.stdout"
+
+    - name: Look for the redirect's unit
+      stat:
+        path: "{{ freesocks_dns_redirect_unit_dir }}/{{ freesocks_dns_redirect_unit }}"
+      register: _dns_redirect_unit_stat
+
+    - name: Stop and disable the redirect's unit
+      command: systemctl disable --now {{ freesocks_dns_redirect_unit }}
+      when: _dns_redirect_unit_stat.stat.exists
+
+    - name: Remove the redirect's files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ freesocks_dns_redirect_unit_dir }}/{{ freesocks_dns_redirect_unit }}"
+        - "{{ freesocks_dns_redirect_file }}"
+        - "{{ freesocks_dns_redirect_sysctl_file }}"
+        - "{{ freesocks_dns_redirect_modules_file }}"
+
+    - name: Reload systemd after removing the redirect's unit
+      command: systemctl daemon-reload
+      when: _dns_redirect_unit_stat.stat.exists
+  rescue:
+    - name: Note a redirect left behind
+      debug:
+        msg: >-
+          The DNS redirect could not be taken down
+          ({{ ansible_failed_result.stderr | default('', true) or ansible_failed_result.msg | default('unknown') }}).
+          Remove it by hand: systemctl disable --now {{ freesocks_dns_redirect_unit }};
+          nft delete table inet freesocks_dns_redirect.

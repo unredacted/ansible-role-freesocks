@@ -18,6 +18,12 @@
     mode: '0755'
   become: yes
 
+# Before the compose file names it: a download that fails or a binary that does
+# not run stops here, with the node left as it runs.
+- name: Put the role's own Xray in place
+  include_tasks: setup/node_xray.yml
+  when: remnawave_node_xray_version | default('', true) | string | length > 0
+
 # Keeps the node's panel secret across runs, so a repeat run leaves the file,
 # and so the container, alone (remnanode_compose.yml).
 - name: Render docker-compose.yml
@@ -61,3 +67,6 @@
     host: 127.0.0.1
     port: "{{ _fcp_bootstrap.nodePort | int }}"
     timeout: 60
+
+- name: Remove the Xray releases the node no longer runs
+  include_tasks: setup/node_xray_clean.yml

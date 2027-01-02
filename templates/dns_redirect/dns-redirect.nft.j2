@@ -1,0 +1,22 @@
+#!/usr/sbin/nft -f
+# Written by ansible-role-freesocks (FCP's dnsRedirect). Do not edit: the next
+# run rewrites it.
+#
+# DNS queries sent to this machine from outside (UDP 53) go to UDP
+# {{ _dns_redirect_port }}, where the node's DNS tunnel listens. Loopback (the node's own
+# resolver) and the machine's outgoing DNS are not touched. What is sent
+# straight to UDP {{ _dns_redirect_port }} is dropped: it is looked at before the redirect
+# rewrites the port, so a redirected query never matches. Its own table; the
+# first two lines replace it in one transaction.
+table inet freesocks_dns_redirect
+delete table inet freesocks_dns_redirect
+table inet freesocks_dns_redirect {
+	chain direct {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname != "lo" fib daddr type local udp dport {{ _dns_redirect_port }} counter drop
+	}
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname != "lo" fib daddr type local udp dport 53 redirect to :{{ _dns_redirect_port }}
+	}
+}

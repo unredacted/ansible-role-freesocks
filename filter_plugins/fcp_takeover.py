@@ -380,6 +380,10 @@ def fcp_takeover_report(r):
                                 else "left running (nothing in its configuration changes), unless the run "
                                      "replaces the node secret (above), which recreates it once"))
 
+    if st.get("xray"):
+        add("Xray: the role's own %s is downloaded, checked against its pinned SHA-256 and mounted over the "
+            "image's, from %s (remnawave_node_xray_version)." % (st.get("xray"), st.get("xray_dir")))
+
     # --- firewall
     backend = r.get("firewall_backend") or "auto"
     if backend == "auto":
@@ -531,6 +535,11 @@ def fcp_takeover_report(r):
                 "an earlier proxy is taken down" if warp_in else "nothing"))
     else:
         add("WARP egress: %s." % ("taken down (stopped, disabled, masked)" if warp_in else "not used"))
+
+    # --- the DNS redirect (setup/dns_redirect.yml)
+    add("DNS redirect: decided by FCP's bootstrap answer (dnsRedirect), which a preview does not ask for: "
+        "where FCP asks, public UDP 53 goes to the port it names (the role's own nftables table, the "
+        "connection-tracking limit raised) unless another program holds it; where not, nothing.")
 
     problems = r.get("problems") or []
     if problems:

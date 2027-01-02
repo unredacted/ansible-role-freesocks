@@ -3,6 +3,9 @@
    Mirrors the Panel UI's generated compose, with our additions:
      - configurable image tag (remnawave_node_image)
      - host log volume mount (remnawave_log_dir) for logrotate
+     - the role's own Xray, only with remnawave_node_xray_version set. Without
+       it nothing may render differently: what docker compose reads from this
+       file decides whether the container is recreated.
    NOTE: SECRET_KEY is intentionally UNQUOTED. In compose list-env syntax
    (- KEY=VALUE) surrounding quotes are kept literally, which would corrupt
    the base64 key value.
@@ -35,3 +38,7 @@ services:
       - NFTABLES_LOGGING={{ 'true' if remnawave_node_nftables_logging | bool else 'false' }}
     volumes:
       - {{ remnawave_log_dir }}:/var/log/remnanode
+{% if remnawave_node_xray_version | default('', true) | string | length > 0 %}
+      # The role's own Xray over the image's (rw-core is a link to it).
+      - {{ remnawave_node_xray_dir }}/{{ remnawave_node_xray_version }}/xray:/usr/local/bin/xray:ro
+{% endif %}

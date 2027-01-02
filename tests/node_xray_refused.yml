@@ -1,0 +1,29 @@
+---
+# tests/node_xray_refused.yml - one case of test_node_xray.yml (b): the run must
+# stop, with nothing put in place and the Xray already there left alone.
+- name: "{{ _bad.label }}"
+  block:
+    - include_role:
+        name: ansible-role-freesocks
+        tasks_from: setup/node_xray.yml
+      vars:
+        remnawave_node_xray_version: "{{ _bad.version }}"
+        ansible_architecture: "{{ _bad.arch }}"
+    - set_fact:
+        _bad_msg: ""
+  rescue:
+    - set_fact:
+        _bad_msg: "{{ ansible_failed_result.msg }}"
+
+- name: "{{ _bad.label }}: what is there"
+  command: ls -A {{ remnawave_node_install_dir }}/xray
+  register: _bad_left
+  changed_when: false
+
+- name: "Assert {{ _bad.label }}"
+  assert:
+    that:
+      - _bad_msg is search(_bad.says)
+      - _bad_left.stdout_lines == ['1.2.3']
+    fail_msg: "{{ _bad_msg }} / {{ _bad_left.stdout_lines }}"
+    success_msg: "{{ _bad.label }}: stopped, nothing put in place."

@@ -1,0 +1,18 @@
+# Written by ansible-role-freesocks (FCP's dnsRedirect).
+[Unit]
+Description=FreeSocks: public UDP 53 redirected to UDP {{ _dns_redirect_port }}
+Documentation=https://github.com/unredacted/ansible-role-freesocks#public-dns-redirect
+DefaultDependencies=no
+# Again after nftables.service, whose start or restart replaces the ruleset.
+After=local-fs.target nftables.service
+Before=network-pre.target docker.service
+Wants=network-pre.target
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f {{ freesocks_dns_redirect_file }}
+
+[Install]
+WantedBy=multi-user.target nftables.service

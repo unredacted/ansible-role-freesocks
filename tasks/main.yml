@@ -18,9 +18,12 @@
 #            render compose, start the node ->
 #            [egress.warp, Freedom nodes] the local WARP egress proxy,
 #            [no egress.warp] take an earlier run's WARP proxy out of the way ->
+#            [dnsRedirect] redirect public UDP/53 to the port FCP named,
+#            [no dnsRedirect] take an earlier run's redirect down ->
 #            hold FCP's router ports back, read which of them are free ->
 #            report applied (and which ports the firewall lets in, whether
-#            the WARP proxy is ready, which router ports are free) ->
+#            the WARP proxy and the DNS redirect are ready, which router
+#            ports are free) ->
 #            [optional] wait for machine_ready
 #   takeover the first deploy on a machine that runs a node the role did not
 #            set up (an adopted node): checked first (takeover/), then the
@@ -92,6 +95,20 @@
     that:
       - freesocks_warp_egress in ['auto', 'off']
     fail_msg: "freesocks_warp_egress must be auto or off (got '{{ freesocks_warp_egress }}')"
+
+- name: Validate the node's own Xray
+  assert:
+    that:
+      - _v is match('^[0-9]+[.][0-9]+[.][0-9]+$')
+      - _v in remnawave_node_xray_releases
+    fail_msg: >-
+      remnawave_node_xray_version must be empty (the node image's own Xray) or
+      a release in remnawave_node_xray_releases (got '{{ _v }}')
+  vars:
+    _v: "{{ remnawave_node_xray_version | string }}"
+  when:
+    - operation_mode != 'wipe'
+    - remnawave_node_xray_version | default('', true) | string | length > 0
 
 - name: Validate the takeover preview switch
   assert:
@@ -279,6 +296,18 @@
     - name: Set up the node-local resolver
       include_tasks: setup/resolver.yml
       when: freesocks_node_resolver | string | lower not in ['off', 'false', 'no']
+
+    # FCP's bootstrap answer carries `dnsRedirect` for a node that is to serve
+    # its DNS tunnel. After the node and the resolver, so nothing here keeps
+    # either down and the listeners read are the run's last; before the report,
+    # which says whether the redirect is in place.
+    - name: Take down an earlier run's DNS redirect (FCP does not ask)
+      include_tasks: setup/dns_redirect_absent.yml
+      when: _fcp_bootstrap.dnsRedirect is not mapping
+
+    - name: Redirect public DNS queries to the port FCP named
+      include_tasks: setup/dns_redirect.yml
+      when: _fcp_bootstrap.dnsRedirect is mapping
 
     # After the node and the WARP proxy are up: the scan sees what listens
     # once the run is done, and the drop-in is written after the WARP one.

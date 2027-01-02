@@ -1,0 +1,24 @@
+---
+# tasks/setup/node_xray_clean.yml - remove the role's Xray releases the node no
+# longer runs (remnawave_node_xray_version changed or emptied). Only once the
+# container is up on the current compose file: Docker cannot start one whose
+# mounted file is gone.
+
+- name: Look for the role's Xray releases
+  find:
+    paths: "{{ remnawave_node_xray_dir }}"
+    file_type: directory
+    use_regex: true
+    patterns: '^[0-9]+[.][0-9]+[.][0-9]+$'
+  register: _node_xray_kept
+  become: "{{ _fcp_become | default(true) }}"
+
+- name: Remove the ones the node no longer runs
+  file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ _node_xray_kept.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: (item.path | basename) != (remnawave_node_xray_version | default('', true) | string)
+  become: "{{ _fcp_become | default(true) }}"
